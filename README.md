@@ -6,6 +6,8 @@ opentg logs in as you (a user session, not a bot), so it reads and writes what y
 channels, forum topics, files, voice messages. Agents drive it like any other CLI, and nothing is sent as you
 without your approval.
 
+<img src="docs/hero.webp" alt="An agent runs opentg send in a terminal; opentg's approval window shows the message and waits for Send or Deny" width="820">
+
 ```sh
 opentg chats --unread
 opentg messages --chat-id 5550123 --since 2026-12-01
@@ -80,7 +82,11 @@ The window comes in three layouts, `opentg setup --window slip|chat|corner`:
 - **slip**: who gets the message in the title and the whole text under it. `esc` denies, `⌘↵` approves.
 - **chat**: the message in its chat, after the last ones there.
 - **corner**: a small card at the top right of the screen that leaves the keyboard where it is; you hold its button
-  down to approve.
+  down, and let go when it is full, to approve.
+
+<img src="docs/layouts.webp" alt="Three approval windows: a deletion in the slip layout, a scheduled message with files and a reply in the chat layout" width="820">
+
+<img src="docs/corner.webp" alt="The corner card over an editor, its hold-to-send button half filled" width="820">
 
 Closing the window is a no, and so are two minutes without an answer. On macOS the window is a native one without a
 frame; on Linux it is a Chromium app window when a Chromium browser is installed, a tab of your browser otherwise.
