@@ -22,10 +22,11 @@ macOS and Linux.
 curl -fsSL https://raw.githubusercontent.com/B0redDev/opentg/main/install.sh | sh
 ```
 
-or with Homebrew:
+or with Homebrew (recent versions ask you to trust a tap that is not theirs):
 
 ```sh
 brew tap b0reddev/opentg https://github.com/B0redDev/opentg
+brew trust b0reddev/opentg
 brew install opentg
 ```
 
