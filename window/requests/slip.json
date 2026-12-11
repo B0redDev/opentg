@@ -1,0 +1,16 @@
+{
+  "layout": "slip",
+  "title": "Delete 2 messages in Mario Rossi?",
+  "action": "Delete",
+  "danger": true,
+  "chat": { "name": "Mario Rossi", "detail": "@mariorossi · private chat" },
+  "before": [],
+  "subject": [
+    { "out": true, "from": "You", "text": "Here is the signed contract.", "at": "2026-12-02 14:02" },
+    { "out": true, "from": "You", "text": "[document contract-draft-v1.pdf 212 KB]", "at": "2026-12-02 14:02" }
+  ],
+  "text": "",
+  "files": [],
+  "notes": [{ "icon": "trash", "text": "Removed for everyone in the chat. It can't be undone." }],
+  "seconds": 120
+}

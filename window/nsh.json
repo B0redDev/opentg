@@ -1,6 +1,6 @@
 {
-  "name": "window",
-  "id": "com.example.window",
+  "name": "opentg-window",
+  "id": "dev.opentg.window",
   "version": "1.0.0",
   "build": 1,
   "rust": ".",

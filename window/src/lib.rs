@@ -4,12 +4,14 @@ use std::io::{Read, Write};
 use std::sync::LazyLock;
 use std::time::Duration;
 
+use nsh_core::canvas::{LineCap, LineJoin, svg_path};
 use nsh_core::desktop::{
     SizeToContent, WindowAttributes, WindowFrameStyle, WindowKind, WindowLevel, WindowPosition,
     Workspaces,
 };
-use nsh_core::element::desktop::window as app_window;
+use nsh_core::element::desktop::{displays, window as app_window};
 use nsh_core::prelude::*;
+use nsh_core::time::{Instant, now as clock_now};
 use serde::Deserialize;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -117,6 +119,31 @@ fn go() -> AdaptiveColor {
     if request().danger { DANGER } else { ACCENT }
 }
 
+/// The question on the screen: how long it has left, and the answer once given.
+#[derive(Clone, Copy)]
+struct Asking {
+    left: Signal<u32>,
+    verdict: Signal<Option<bool>>,
+    opened: Instant,
+}
+
+impl Asking {
+    fn decide(self, approve: bool) {
+        // A window that takes the keyboard also takes the keys meant for another one: nothing approves for the first moment.
+        let early = clock_now().saturating_duration_since(self.opened) < Duration::from_millis(400);
+        if self.verdict.get_untracked().is_some() || approve && early {
+            return;
+        }
+        self.verdict.set(Some(approve));
+        if approve {
+            // Long enough to see the write marked as approved.
+            set_timeout(Duration::from_millis(180), || answer(true));
+        } else {
+            answer(false)
+        }
+    }
+}
+
 const BAYER: [u8; 64] = [
     0, 32, 8, 40, 2, 34, 10, 42, 48, 16, 56, 24, 50, 18, 58, 26, 12, 44, 4, 36, 14, 46, 6, 38, 60,
     28, 52, 20, 62, 30, 54, 22, 3, 35, 11, 43, 1, 33, 9, 41, 51, 19, 59, 27, 49, 17, 57, 25, 15,
@@ -153,27 +180,191 @@ fn dither(
     .on_layout(move |frame: &Bounds<Points>| area.set((frame.size.width.0, frame.size.height.0)))
 }
 
+/// A dither that covers the view it is put in.
+fn behind(dither: CanvasView) -> View {
+    view()
+        .absolute()
+        .top(px(0.0))
+        .left(px(0.0))
+        .right(px(0.0))
+        .bottom(px(0.0))
+        .child(dither.flex_1())
+}
+
+/// Progress drawn with a dithered edge: full up to `filled`, fading over the next quarter.
+fn progress(
+    color: impl Fn() -> AdaptiveColor + 'static,
+    filled: impl Fn() -> f32 + 'static,
+) -> View {
+    behind(dither(2.0, color, move |u, _| (filled() * 1.25 - u) * 4.0))
+}
+
+const CIRCLE: &str = "M2.25 8a5.75 5.75 0 1 0 11.5 0a5.75 5.75 0 1 0 -11.5 0";
+
+/// One of the page's icons, stroked on a 16-point grid.
+fn icon(name: &str, side: f32, color: AdaptiveColor) -> CanvasView {
+    let paths: &[&str] = match name {
+        "file" => &["M4 1.75h5.5l3 3v9.5H4zM9.25 1.75V5h3.25"],
+        "clock" => &[CIRCLE, "M8 4.75V8l2.25 1.5"],
+        "mute" => &["M4.5 11.5V7a3.5 3.5 0 0 1 7 0v4.5l1 1h-9zM7 14.25h2M2.5 2.5l11 11"],
+        "trash" => &["M3 4.5h10M6.25 4.5V2.75h3.5V4.5M4.5 4.5l.5 8.75h6l.5-8.75"],
+        _ => &[CIRCLE, "M8 7.25v3.5M8 5.1v.1"],
+    };
+    let paths: Vec<_> = paths.iter().map(|d| svg_path(d)).collect();
+    canvas(move || {
+        let painter = Painter::new()
+            .scale(side / 16.0, side / 16.0)
+            .stroke_color(now(color))
+            .line_width(1.4)
+            .line_cap(LineCap::Round)
+            .line_join(LineJoin::Round);
+        paths
+            .iter()
+            .fold(painter, |painter, path| painter.stroke_path(path))
+    })
+    .size(px(side))
+    .flex_shrink_0()
+}
+
+/// A mirrored pixel face from the chat's name: the same chat always gets the same one.
+fn avatar(name: &str, side: f32) -> View {
+    let hash = name.chars().fold(2_166_136_261_u32, |hash, char| {
+        (hash ^ char as u32).wrapping_mul(16_777_619)
+    });
+    let color = Hsla {
+        h: (hash % 360) as f32 / 360.0,
+        s: 0.65,
+        l: 0.58,
+        a: 1.0,
+    };
+    let cell = (side - 2.0) / 7.0;
+    let mut painter = Painter::new().fill_color(color).begin_path();
+    for y in 0..7 {
+        for x in 0..4 {
+            if hash >> (y * 4 + x) & 1 == 1 {
+                for column in [x, 6 - x] {
+                    let origin = point(px(column as f32 * cell), px(y as f32 * cell));
+                    painter = painter.rect(bounds(origin, size(px(cell), px(cell))));
+                }
+            }
+        }
+    }
+    view()
+        .size(px(side))
+        .flex_shrink_0()
+        .rounded(px(3.0))
+        .border_1()
+        .border_color(LINE)
+        .bg(RAISED)
+        .child(canvas(painter.fill()).size(px(side - 2.0)))
+}
+
 fn clock(seconds: u32) -> String {
     format!("{}:{:02}", seconds / 60, seconds % 60)
 }
 
+/// "2026-12-02 14:02" from the daemon, in local time: only the time when it is today's.
+fn at(stamp: &str) -> String {
+    let today = chrono::Local::now().format("%Y-%m-%d ").to_string();
+    stamp.strip_prefix(&today).unwrap_or(stamp).to_owned()
+}
+
 fn key(label: &'static str) -> Text {
     text(label)
+        .font_family("ui-monospace")
         .text_size(px(11.0))
+        .line_height(px(16.5))
         .px(px(4.0))
         .rounded(px(3.0))
         .border_1()
         .border_color(move || now(INK).opacity(0.35))
 }
 
-fn slip(left: Signal<u32>) -> impl IntoElement {
+fn approve_key() -> Text {
+    key(if cfg!(target_os = "macos") {
+        "⌘↵"
+    } else {
+        "Ctrl ↵"
+    })
+    .border_color(move || now(ON_GO).opacity(0.35))
+}
+
+fn tag(label: impl Fn() -> String + 'static) -> Text {
+    text(label)
+        .flex_shrink_0()
+        .text_size(px(11.5))
+        .line_height(px(11.5))
+        .tabular_nums()
+        .text_color(MUTED)
+        .px(px(6.0))
+        .py(px(4.0))
+        .rounded(px(3.0))
+        .border_1()
+        .border_color(LINE)
+}
+
+fn button(height: f32) -> View {
+    view()
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .gap(px(8.0))
+        .h(px(height))
+        .px(px(14.0))
+        .rounded(px(4.0))
+        .border_1()
+        .active(|style| style.opacity(0.8))
+}
+
+fn label(words: impl Into<String>) -> Text {
+    text(words.into())
+        .text_size(px(13.0))
+        .font_weight(FontWeight::MEDIUM)
+}
+
+fn deny(asking: Asking, height: f32, with_key: bool) -> View {
+    button(height)
+        .border_color(LINE)
+        .bg(RAISED)
+        .on_press(move || asking.decide(false))
+        .child(label("Deny"))
+        .child(with_key.then(|| key("esc")))
+}
+
+fn approve(asking: Asking) -> View {
+    button(36.0)
+        .border_color(go())
+        .bg(go())
+        .on_press(move || asking.decide(true))
+        .child(label(request().action.clone()).text_color(ON_GO))
+        .child(approve_key().text_color(ON_GO))
+}
+
+/// The person who wrote a message the write touches, and when.
+fn by(words: String) -> Text {
+    text(words)
+        .text_size(px(12.0))
+        .line_height(px(18.0))
+        .text_color(MUTED)
+}
+
+fn file(name: &str) -> View {
+    view()
+        .flex_row()
+        .items_center()
+        .gap(px(8.0))
+        .child(icon("file", 16.0, INK))
+        .child(text(name.to_owned()).flex_shrink(1.0).text_size(px(13.0)))
+}
+
+fn slip(asking: Asking) -> View {
     let request = request();
-    let total = request.seconds.max(1) as f32;
     let header = view()
         .px(px(20.0))
         .pt(px(20.0))
         .pb(px(16.0))
         .child(
+            // The wash lives in the top padding, so no title ever runs under it.
             view()
                 .absolute()
                 .top(px(0.0))
@@ -190,58 +381,64 @@ fn slip(left: Signal<u32>) -> impl IntoElement {
         .child(
             text(request.title.clone())
                 .text_size(px(19.0))
+                .line_height(px(24.7))
+                .letter_spacing(px(-0.285))
                 .font_weight(FontWeight::SEMIBOLD),
         )
         .child(
             text(request.chat.detail.clone())
                 .text_size(px(12.5))
+                .line_height(px(18.75))
                 .text_color(MUTED)
                 .mt(px(4.0)),
         );
 
     let row = || view().py(px(12.0)).border_t_1().border_color(LINE);
-    let body = view()
-        .px(px(20.0))
-        .child(
-            (!request.text.is_empty())
-                .then(|| row().child(text(request.text.clone()).text_size(px(15.0)))),
-        )
-        .child((!request.files.is_empty()).then(|| {
-            row().gap(px(6.0)).child(
-                request
-                    .files
-                    .iter()
-                    .map(|file| text(file.clone()).text_size(px(13.0))),
-            )
-        }))
-        .child((!request.notes.is_empty()).then(|| {
-            row().gap(px(6.0)).child(request.notes.iter().map(|note| {
-                text(note.text.clone())
-                    .text_size(px(12.5))
-                    .text_color(MUTED)
+    let message = |words: &str| {
+        text(words.to_owned())
+            .select_text()
+            .text_size(px(15.0))
+            .line_height(px(23.25))
+    };
+    let quoted = request.before.iter().chain(&request.subject).map(|bubble| {
+        row()
+            .child(by(format!("{}, {}", bubble.from, at(&bubble.at))))
+            .child(message(&bubble.text))
+    });
+    let body = scroll().flex_shrink(1.0).child(
+        view()
+            .px(px(20.0))
+            .child(quoted.collect::<Vec<_>>())
+            .child((!request.text.is_empty()).then(|| row().child(message(&request.text))))
+            .child((!request.files.is_empty()).then(|| {
+                row()
+                    .gap(px(6.0))
+                    .child(request.files.iter().map(|name| file(name)))
             }))
-        }));
-
-    let time = view().h(px(4.0)).child(
-        dither(
-            2.0,
-            || MUTED,
-            move |u, _| (left.get() as f32 / total * 1.25 - u) * 4.0,
-        )
-        .flex_1(),
+            .child((!request.notes.is_empty()).then(|| {
+                row().gap(px(6.0)).child(request.notes.iter().map(|note| {
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(icon(&note.icon, 16.0, MUTED))
+                        .child(
+                            text(note.text.clone())
+                                .flex_shrink(1.0)
+                                .text_size(px(12.5))
+                                .text_color(MUTED),
+                        )
+                }))
+            })),
     );
 
-    let button = || {
-        view()
-            .flex_row()
-            .items_center()
-            .gap(px(8.0))
-            .h(px(36.0))
-            .px(px(14.0))
-            .rounded(px(4.0))
-            .border_1()
-            .active(|style| style.opacity(0.8))
-    };
+    let total = request.seconds.max(1) as f32;
+    let left = asking.left;
+    let time = view()
+        .h(px(4.0))
+        .flex_shrink_0()
+        .child(progress(|| MUTED, move || left.get() as f32 / total));
+
     let footer = view()
         .flex_row()
         .items_center()
@@ -252,44 +449,363 @@ fn slip(left: Signal<u32>) -> impl IntoElement {
             text(move || format!("Denies itself in {}", clock(left.get())))
                 .flex_1()
                 .text_size(px(12.0))
+                .tabular_nums()
                 .text_color(MUTED),
         )
+        .child(deny(asking, 36.0, true))
+        .child(approve(asking));
+
+    view()
+        .flex_shrink(1.0)
+        .min_h(px(0.0))
+        .child(header)
+        .child(body)
+        .child(time)
+        .child(footer)
+}
+
+fn chat(asking: Asking) -> View {
+    let request = request();
+    let left = asking.left;
+    let approved = move || asking.verdict.get() == Some(true);
+    let header = view()
+        .flex_row()
+        .items_center()
+        .gap(px(12.0))
+        .px(px(16.0))
+        .py(px(12.0))
+        .border_b_1()
+        .border_color(LINE)
+        .child(avatar(&request.chat.name, 35.0))
         .child(
-            button()
-                .border_color(LINE)
-                .bg(RAISED)
-                .on_press(|| answer(false))
-                .child(text("Deny").text_size(px(13.0)))
-                .child(key("esc")),
-        )
-        .child(
-            button()
-                .border_color(go())
-                .bg(go())
-                .on_press(|| answer(true))
+            view()
+                .flex_1()
+                .min_w(px(0.0))
                 .child(
-                    text(request.action.clone())
-                        .text_size(px(13.0))
-                        .text_color(ON_GO),
+                    text(request.chat.name.clone())
+                        .text_size(px(14.5))
+                        .line_height(px(18.85))
+                        .font_weight(FontWeight::SEMIBOLD),
                 )
                 .child(
-                    key(if cfg!(target_os = "macos") {
-                        "⌘↵"
-                    } else {
-                        "Ctrl ↵"
-                    })
-                    .text_color(ON_GO),
+                    text(request.chat.detail.clone())
+                        .text_size(px(12.5))
+                        .line_height(px(18.75))
+                        .text_color(MUTED),
                 ),
+        )
+        .child(tag(move || format!("Waiting · {}", clock(left.get()))));
+
+    let bubble = |out: bool| {
+        let shape = view()
+            .max_w(relative(0.8))
+            .px(px(12.0))
+            .py(px(8.0))
+            .rounded(px(10.0))
+            .border_1()
+            .border_color(LINE)
+            .bg(RAISED);
+        if out {
+            shape.self_end().rounded_br(px(2.0))
+        } else {
+            shape.self_start().rounded_bl(px(2.0))
+        }
+    };
+    let words = |words: &str| {
+        text(words.to_owned())
+            .select_text()
+            .text_size(px(14.0))
+            .line_height(px(20.3))
+    };
+    let message = |message: &Bubble, subject: bool| {
+        let shown = bubble(message.out)
+            .child(
+                (!message.out && message.from != request.chat.name)
+                    .then(|| by(message.from.clone())),
+            )
+            .child(words(&message.text))
+            .child(
+                text(at(&message.at))
+                    .self_end()
+                    .mt(px(4.0))
+                    .text_size(px(11.0))
+                    .tabular_nums()
+                    .text_color(MUTED),
+            );
+        if subject {
+            // A deletion fades what it removes once approved.
+            shown.border_color(go()).bg(SURFACE).opacity(move || {
+                if request.danger && approved() {
+                    0.2_f32
+                } else {
+                    1.0
+                }
+            })
+        } else {
+            shown
+        }
+    };
+    let pending = (!request.text.is_empty() || !request.files.is_empty()).then(|| {
+        let ink = move || if approved() { ON_GO } else { INK };
+        bubble(true)
+            .border_color(go())
+            .bg(move || if approved() { go() } else { SURFACE })
+            .gap(px(6.0))
+            .child(request.files.iter().map(|name| {
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(icon("file", 16.0, INK))
+                    .child(
+                        text(name.clone())
+                            .flex_shrink(1.0)
+                            .text_size(px(13.0))
+                            .text_color(ink),
+                    )
+            }))
+            .child((!request.text.is_empty()).then(|| {
+                words(&request.text)
+                    .mt(px(if request.files.is_empty() { 0.0 } else { 2.0 }))
+                    .text_color(ink)
+            }))
+    });
+    let chips = request.notes.iter().map(|note| {
+        view()
+            .self_end()
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .px(px(6.0))
+            .py(px(4.0))
+            .rounded(px(3.0))
+            .border_1()
+            .border_color(LINE)
+            .bg(SURFACE)
+            .child(icon(&note.icon, 14.0, MUTED))
+            .child(
+                text(note.text.clone())
+                    .flex_shrink(1.0)
+                    .text_size(px(11.5))
+                    .text_color(MUTED),
+            )
+    });
+
+    let scroller = element_ref();
+    let bubbles = view()
+        .flex_grow(1.0)
+        .justify_end()
+        .gap(px(8.0))
+        .p(px(16.0))
+        .child(
+            request
+                .before
+                .iter()
+                .map(|m| message(m, false))
+                .collect::<Vec<_>>(),
+        )
+        .child(
+            request
+                .subject
+                .iter()
+                .map(|m| message(m, true))
+                .collect::<Vec<_>>(),
+        )
+        .child(pending)
+        .child(chips.collect::<Vec<_>>())
+        // The newest messages are the ones next to the write.
+        .on_layout(move |_: &Bounds<Points>| scroller.scroll_to_end(false));
+    let paper = behind(dither(3.0, || LINE, |_, v| 0.03 + 0.19 * v));
+    let middle = view().flex_shrink(1.0).min_h(px(200.0)).child(paper).child(
+        scroll()
+            .element_ref(&scroller)
+            .flex_grow(1.0)
+            .flex_shrink(1.0)
+            .child(bubbles),
+    );
+
+    let footer = view()
+        .flex_row()
+        .gap(px(10.0))
+        .p(px(12.0))
+        .border_t_1()
+        .border_color(LINE)
+        .child(deny(asking, 36.0, true))
+        .child(approve(asking).flex_1());
+
+    view()
+        .flex_shrink(1.0)
+        .min_h(px(0.0))
+        .child(header)
+        .child(middle)
+        .child(footer)
+}
+
+fn corner(asking: Asking) -> View {
+    let request = request();
+    let left = asking.left;
+    let detail = std::iter::once(request.chat.detail.as_str())
+        .chain(request.notes.iter().map(|note| note.text.as_str()))
+        .collect::<Vec<_>>()
+        .join(" · ");
+    let header = view()
+        .flex_row()
+        .items_start()
+        .gap(px(10.0))
+        .child(avatar(&request.chat.name, 28.0))
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(0.0))
+                .child(
+                    text(request.title.trim_end_matches('?').to_owned())
+                        .text_size(px(13.5))
+                        .line_height(px(17.55))
+                        .font_weight(FontWeight::SEMIBOLD),
+                )
+                .child(
+                    text(detail)
+                        .text_size(px(12.0))
+                        .line_height(px(18.0))
+                        .text_color(MUTED),
+                ),
+        )
+        .child(tag(move || clock(left.get())));
+
+    let touched = request
+        .before
+        .iter()
+        .chain(&request.subject)
+        .map(|message| message.text.as_str());
+    let everything = touched
+        .chain(request.files.iter().map(String::as_str))
+        .chain([request.text.as_str()])
+        .filter(|words| !words.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let open = signal(false);
+    let more = view()
+        .mt(px(10.0))
+        .tooltip(text("Show all of it"))
+        .on_press(move || open.update(|open| *open = !*open))
+        .child(
+            text(everything)
+                .text_size(px(14.0))
+                .line_height(px(20.3))
+                .number_of_lines(move || if open.get() { 0_u32 } else { 2 }),
         );
 
-    view().child(header).child(body).child(time).child(footer)
+    let footer = view()
+        .flex_row()
+        .gap(px(8.0))
+        .pt(px(12.0))
+        .child(deny(asking, 32.0, false))
+        .child(hold(asking));
+
+    view().p(px(14.0)).child(header).child(more).child(footer)
+}
+
+/// The corner's approve button: it fills while it is held down, and letting go of it full is the approval.
+/// A release it never hears of approves nothing: the next press starts from empty.
+fn hold(asking: Asking) -> View {
+    let filled = signal(0.0_f32);
+    let held = signal(false);
+    let width = signal(0.0_f32);
+    // Each press or release starts a new run of frames and ends the one before.
+    let runs = signal(0_u32);
+    let run = move || {
+        runs.update(|runs| *runs += 1);
+        let this = runs.get_untracked();
+        let mut last = clock_now();
+        spawn(async move {
+            while runs.get_untracked() == this {
+                let frame = next_frame().await;
+                let elapsed = frame.saturating_duration_since(last).as_secs_f32() * 1000.0;
+                last = frame;
+                let holding = held.get_untracked();
+                let step = if holding {
+                    elapsed / 650.0
+                } else {
+                    -elapsed / 180.0
+                };
+                let next = (filled.get_untracked() + step).clamp(0.0, 1.0);
+                filled.set(next);
+                if holding && next == 1.0 || !holding && next == 0.0 {
+                    break;
+                }
+            }
+        });
+    };
+    let words = move || {
+        let verb = if filled.get() == 1.0 {
+            "Release"
+        } else {
+            "Hold"
+        };
+        format!("{verb} to {}", request().action.to_lowercase())
+    };
+    // The same label in the colour that reads on the fill, shown only where the fill has reached:
+    // its dithered edge is centred an eighth of the button behind its leading pixel.
+    let over = view()
+        .absolute()
+        .top(px(0.0))
+        .bottom(px(0.0))
+        .left(px(0.0))
+        .overflow_hidden()
+        .w(move || relative((filled.get() * 1.25 - 0.125).clamp(0.0, 1.0)))
+        .child(
+            view()
+                .absolute()
+                .top(px(0.0))
+                .bottom(px(0.0))
+                .left(px(0.0))
+                .w(move || px(width.get()))
+                .items_center()
+                .justify_center()
+                .child(label(words()).text_color(ON_GO)),
+        );
+    view()
+        .flex_1()
+        .h(px(32.0))
+        .items_center()
+        .justify_center()
+        .rounded(px(4.0))
+        .border_1()
+        .border_color(go())
+        .bg(RAISED)
+        .overflow_hidden()
+        .on_layout(move |frame: &Bounds<Points>| width.set(frame.size.width.0))
+        .on_press_down(move || {
+            filled.set(0.0);
+            held.set(true);
+            run();
+        })
+        .on_press_up(move || {
+            held.set(false);
+            run();
+        })
+        .on_press(move || {
+            if filled.get_untracked() == 1.0 {
+                asking.decide(true);
+            }
+        })
+        .child(progress(go, move || filled.get()))
+        .child(label(words()))
+        .child(over)
+}
+
+/// The UI set `nsh` builds its development hosts and test runners with (`nsh.json` `"rust"`).
+#[native_module("opentg-window/native")]
+fn native(registry: &mut Registry) {
+    registry.register::<App>();
 }
 
 /// The application's root: the one window, as tall as what it shows.
 #[component]
 pub fn App() -> impl IntoElement {
     let request = request();
-    let corner = request.layout == Layout::Corner;
+    let layout = request.layout;
+    let corner_card = layout == Layout::Corner;
     let mut attributes = WindowAttributes::default();
     attributes.frame = Some(WindowFrameStyle::None);
     attributes.size_to_content = Some(SizeToContent::Both);
@@ -298,36 +814,57 @@ pub fn App() -> impl IntoElement {
     attributes.workspaces = Some(Workspaces::All);
     attributes.transparent = Some(true);
     attributes.shadow = Some(true);
-    attributes.focusable = Some(!corner);
-    attributes.activate = Some(!corner);
+    attributes.focusable = Some(!corner_card);
+    attributes.activate = Some(!corner_card);
+    // The corner card sits at the top right of the screen, 16 points in.
+    let position = displays()
+        .into_iter()
+        .find(|display| display.primary)
+        .filter(|_| corner_card)
+        .map_or(WindowPosition::Center, |display| {
+            let area = display.visible_bounds;
+            WindowPosition::At(point(
+                area.origin.x + area.size.width - px(layout.width() as f32 + 16.0),
+                area.origin.y + px(16.0),
+            ))
+        });
     app_window()
         .id("main")
-        .kind(if corner {
+        .kind(if corner_card {
             WindowKind::Panel
         } else {
             WindowKind::Normal
         })
         .title(request.title.clone())
-        .default_position(WindowPosition::Center)
+        .default_position(position)
         .attributes(attributes)
         .content(move || {
-            let left = signal(request.seconds);
+            let asking = Asking {
+                left: signal(request.seconds),
+                verdict: signal(None),
+                opened: clock_now(),
+            };
             set_interval(Duration::from_secs(1), move || {
-                left.update(|seconds| *seconds = seconds.saturating_sub(1));
-                if left.get_untracked() == 0 {
-                    answer(false);
+                asking
+                    .left
+                    .update(|seconds| *seconds = seconds.saturating_sub(1));
+                if asking.left.get_untracked() == 0 {
+                    asking.decide(false);
                 }
             });
-            on_key("escape", |_| answer(false));
-            on_key("mod+enter", |_| answer(true));
+            on_key("escape", move |_| asking.decide(false));
+            on_key("mod+enter", move |_| asking.decide(true));
             view()
-                .w(px(request.layout.width() as f32))
+                .w(px(layout.width() as f32))
+                .max_h(px(640.0))
                 .rounded(px(10.0))
                 .border_1()
                 .border_color(LINE)
                 .bg(SURFACE)
                 .text_color(INK)
                 .overflow_hidden()
-                .child(slip(left))
+                .child((layout == Layout::Slip).then(|| slip(asking)))
+                .child((layout == Layout::Chat).then(|| chat(asking)))
+                .child(corner_card.then(|| corner(asking)))
         })
 }
