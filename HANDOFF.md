@@ -30,7 +30,9 @@ has checked yet.
 
 - `main` is released as `v0.2.0` (binaries, `install.sh`, Homebrew formula). Nothing on `main` is half done.
 - This branch adds `window/`, the Rust app (`cargo build --manifest-path window/Cargo.toml`, 47 s the first time
-  on an M-series Mac). Try it with a request on stdin: `window/target/debug/opentg-window < request.json`.
+  on an M-series Mac). Try it with a request on stdin: `window/target/debug/opentg-window < request.json`. A development host
+  (`nsh run window`, then `nsh test --attach` for a screenshot) has no stdin to give: name the file in
+  `OPENTG_WINDOW_REQUEST` instead.
 - Written: reading the request, the answer on stdout, the `slip` layout without icons (title, text, files, notes,
   the dithered wash and countdown bar, Deny and Approve, Escape and Cmd+Enter, the countdown that denies).
 - Seen on macOS, by its bounds only (no screenshot was possible): the window opens frameless at 480 × 246, as tall
