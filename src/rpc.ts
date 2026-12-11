@@ -31,6 +31,8 @@ async function start(): Promise<void> {
   const log = openSync(LOG, 'a', 0o600)
   const daemon = spawn(SELF[0] ?? process.execPath, [...SELF.slice(1), 'daemon'], {
     detached: true,
+    // On Windows a detached process gets a console window of its own.
+    windowsHide: true,
     stdio: ['ignore', log, log],
   })
   daemon.unref()

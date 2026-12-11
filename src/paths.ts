@@ -5,20 +5,27 @@ import { join } from 'node:path'
 // Set by the release build; a checkout has none.
 declare const OPENTG_BUILD: string | undefined
 
-const state = process.env.XDG_STATE_HOME ?? join(homedir(), '.local/state')
+export const WINDOWS = process.platform === 'win32'
+
+function home(): string {
+  if (process.platform === 'darwin') return join(homedir(), 'Library/Application Support/opentg')
+  if (WINDOWS) return join(process.env.APPDATA ?? join(homedir(), 'AppData/Roaming'), 'opentg')
+  return join(process.env.XDG_STATE_HOME ?? join(homedir(), '.local/state'), 'opentg')
+}
 
 /** Everything opentg keeps: its config, the daemon's socket and logs, and the secrets when they live in a file. */
-export const HOME =
-  process.env.OPENTG_HOME ??
-  (process.platform === 'darwin' ? join(homedir(), 'Library/Application Support/opentg') : join(state, 'opentg'))
+export const HOME = process.env.OPENTG_HOME ?? home()
 export const CONFIG = join(HOME, 'config.json')
 export const SOCKET = join(HOME, 'daemon.sock')
 export const LOG = join(HOME, 'daemon.log')
 export const WRITES = join(HOME, 'writes.log')
 export const DOWNLOADS = join(homedir(), 'Downloads/opentg')
 
+/** The command that opens an address in the user's browser. */
+export const OPEN = process.platform === 'darwin' ? ['open'] : WINDOWS ? ['explorer'] : ['xdg-open']
+
 /** How to start this same program again: a release is one binary, a checkout is bun plus the entry file. */
-export const SELF = Bun.main.startsWith('/$bunfs/') ? [process.execPath] : [process.execPath, Bun.main]
+export const SELF = /^(\/\$bunfs\/|B:[\\/]~BUN[\\/])/.test(Bun.main) ? [process.execPath] : [process.execPath, Bun.main]
 
 /** Changes whenever the code or the config does: a daemon started before the change runs a stale one. */
 export function build(): string {

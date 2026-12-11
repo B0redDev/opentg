@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import approvePage from './approve.html.txt' with { type: 'text' }
-import { HOME } from './paths.ts'
+import { HOME, OPEN } from './paths.ts'
 import frameless from './window.js.txt' with { type: 'text' }
 
 export interface Bubble {
@@ -50,7 +50,8 @@ const WIDTH = { slip: 480, chat: 420, corner: 340 }
 
 /**
  * macOS: a window of the system's own, without a frame. Linux: a window without browser bars from a Chromium
- * browser, on a profile of its own so that the window is ours to size and to close; any other browser gets a tab.
+ * browser, on a profile of its own so that the window is ours to size and to close; any other browser, and
+ * Windows, get a tab.
  */
 const show: Show = (url, layout) => {
   if (process.platform === 'darwin') {
@@ -63,7 +64,7 @@ const show: Show = (url, layout) => {
     .find(path => path !== null)
   const quiet = { stdin: 'ignore', stdout: 'ignore', stderr: 'ignore' } as const
   if (!chromium) {
-    Bun.spawn(['xdg-open', url], quiet)
+    Bun.spawn([...OPEN, url], quiet)
     return { closed: new Promise(() => {}), close() {} }
   }
   const flags = ['--no-first-run', '--no-default-browser-check', '--password-store=basic']

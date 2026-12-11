@@ -3,6 +3,7 @@ import { chmodSync, mkdtempSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { type Approval, ask, native, page, type Show, type Window } from '../src/approval.ts'
+import { WINDOWS } from '../src/paths.ts'
 
 const request: Approval = {
   layout: 'slip',
@@ -70,7 +71,8 @@ test('a second write waits for the answer to the first', async () => {
   expect(await Promise.all(answers)).toEqual([false, true])
 })
 
-test('the native window gets the request on its stdin; one that cannot open leaves the question to the page', async () => {
+// The fake windows are shell scripts.
+test.skipIf(WINDOWS)('the native window gets the request on its stdin; one that cannot open leaves the question to the page', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'opentg-window-'))
   let instead = 0
   const page: Window = () => ({ answer: Promise.resolve(++instead > 0), close() {} })

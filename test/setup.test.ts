@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from 'n
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { agents, GATED } from '../src/agents.ts'
-import { HOME } from '../src/paths.ts'
+import { HOME, WINDOWS } from '../src/paths.ts'
 import { openStore } from '../src/store.ts'
 
 function agent(home: string, name: string) {
@@ -17,7 +17,8 @@ test('the file store gives back what it saved, in a file only the user can read'
   expect(await store.read()).toEqual({ apiId: undefined, apiHash: undefined, session: undefined })
   await store.save({ apiId: 7, apiHash: 'abc', session: 'secret' })
   expect(await store.read()).toEqual({ apiId: 7, apiHash: 'abc', session: 'secret' })
-  expect(statSync(join(HOME, 'secrets.json')).mode & 0o777).toBe(0o600)
+  // Windows has no mode bits: the folder of the user's profile keeps others out.
+  if (!WINDOWS) expect(statSync(join(HOME, 'secrets.json')).mode & 0o777).toBe(0o600)
   await store.save({ apiId: 7, apiHash: 'abc', session: '' })
   expect(await store.read()).toEqual({ apiId: 7, apiHash: 'abc', session: undefined })
 })
