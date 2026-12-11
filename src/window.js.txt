@@ -1,0 +1,69 @@
+// Run by `osascript -l JavaScript` with the page's address, its layout and its width:
+// a window without a frame, as tall as the page says it is.
+ObjC.import('Cocoa')
+ObjC.import('WebKit')
+
+function run([url, layout, wide]) {
+  const width = Number(wide)
+  const corner = layout === 'corner'
+  const app = $.NSApplication.sharedApplication
+  app.setActivationPolicy($.NSApplicationActivationPolicyAccessory)
+
+  // A window without a title bar refuses the keyboard, and a view in a window that is not key swallows the first click.
+  ObjC.registerSubclass({
+    name: 'OpentgPanel',
+    superclass: 'NSPanel',
+    methods: { canBecomeKeyWindow: { types: ['bool', []], implementation: () => true } },
+  })
+  ObjC.registerSubclass({
+    name: 'OpentgWebView',
+    superclass: 'WKWebView',
+    methods: {
+      'acceptsFirstMouse:': { types: ['bool', ['id']], implementation: () => true },
+      needsPanelToBecomeKey: { types: ['bool', []], implementation: () => false },
+    },
+  })
+
+  // The corner card is a palette: it takes clicks and leaves the keyboard, and the app in front, where they are.
+  const style = $.NSWindowStyleMaskBorderless | (corner ? $.NSWindowStyleMaskNonactivatingPanel : 0)
+  const start = $.NSMakeRect(0, 0, width, 10)
+  const panel = $.OpentgPanel.alloc.initWithContentRectStyleMaskBackingDefer(start, style, $.NSBackingStoreBuffered, false)
+  panel.setBecomesKeyOnlyIfNeeded(corner)
+  panel.setLevel($.NSFloatingWindowLevel)
+  panel.setOpaque(false)
+  panel.setBackgroundColor($.NSColor.clearColor)
+  panel.setHasShadow(true)
+  panel.setHidesOnDeactivate(false)
+  panel.contentView.setWantsLayer(true)
+  panel.contentView.layer.setCornerRadius(10)
+  panel.contentView.layer.setMasksToBounds(true)
+
+  let web
+  ObjC.registerSubclass({
+    name: 'OpentgBridge',
+    methods: {
+      'userContentController:didReceiveScriptMessage:': {
+        types: ['void', ['id', 'id']],
+        implementation(_controller, message) {
+          const height = message.body.doubleValue
+          const screen = $.NSScreen.mainScreen.visibleFrame
+          const x = screen.origin.x + (corner ? screen.size.width - width - 16 : (screen.size.width - width) / 2)
+          const y = screen.origin.y + (corner ? screen.size.height - height - 16 : ((screen.size.height - height) * 2) / 3)
+          panel.setFrameDisplay($.NSMakeRect(x, y, width, height), true)
+          if (corner) return panel.orderFrontRegardless
+          app.activateIgnoringOtherApps(true)
+          panel.makeKeyAndOrderFront(panel)
+          panel.makeFirstResponder(web)
+        },
+      },
+    },
+  })
+
+  const config = $.WKWebViewConfiguration.alloc.init
+  config.userContentController.addScriptMessageHandlerName($.OpentgBridge.alloc.init, 'opentg')
+  web = $.OpentgWebView.alloc.initWithFrameConfiguration(start, config)
+  web.setAutoresizingMask($.NSViewWidthSizable | $.NSViewHeightSizable)
+  panel.contentView.addSubview(web)
+  web.loadRequest($.NSURLRequest.requestWithURL($.NSURL.URLWithString(url)))
+  app.run
+}

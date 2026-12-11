@@ -1,0 +1,340 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>opentg</title>
+<style>
+  :root {
+    --desk: #d8d5ca; --surface: #f4f2eb; --raised: #fffefa; --line: #c6c2b4; --ink: #161614; --muted: #5c5a52;
+    --accent: #1d4fd8; --danger: #b3261a; --on-go: #fff; --go: var(--accent);
+    --ease: cubic-bezier(0.23, 1, 0.32, 1);
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --desk: #070708; --surface: #101011; --raised: #19191b; --line: #303033; --ink: #eceae4; --muted: #a09e95;
+      --accent: #5b97ff; --danger: #ff6f61; --on-go: #0a0a0b;
+    }
+  }
+  .danger { --go: var(--danger); }
+
+  * { box-sizing: border-box; margin: 0; }
+  ::selection { background: var(--go); color: var(--on-go); }
+  html, body { height: 100%; }
+  body {
+    display: flex; align-items: center; justify-content: center; background: var(--desk); color: var(--ink); cursor: default;
+    font: 14px/1.5 ui-sans-serif, -apple-system, "Segoe UI", system-ui, sans-serif; -webkit-font-smoothing: antialiased;
+  }
+  main {
+    display: flex; flex: none; flex-direction: column; width: 100%; height: 100%; overflow: hidden; background: var(--surface);
+    animation: arrive 220ms var(--ease) backwards;
+  }
+  @keyframes arrive { from { opacity: 0; transform: scale(0.97); } }
+  @media (prefers-reduced-motion: reduce) { main { animation: none; } }
+  /* A browser tab is wider than the window this page is drawn for. */
+  @media (min-width: 600px) {
+    main { width: 480px; height: auto; max-height: min(640px, 92vh); border: 1px solid var(--line); border-radius: 10px; }
+    main.chat { width: 420px; }
+    main.corner { width: 340px; }
+  }
+  /* The frameless window is the card itself. */
+  .native main { border: 1px solid var(--line); border-radius: 10px; }
+
+  .dither { position: absolute; top: 0; left: 0; image-rendering: pixelated; pointer-events: none; }
+  .icon { flex: none; width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.4; stroke-linecap: round; stroke-linejoin: round; }
+  h1 { font-size: 19px; font-weight: 600; line-height: 1.3; letter-spacing: -0.015em; overflow-wrap: anywhere; text-wrap: balance; }
+  .detail { font-size: 12.5px; color: var(--muted); }
+  .text { white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }
+  .by { display: block; font-size: 12px; color: var(--muted); }
+  .file, .note { display: flex; align-items: center; gap: 8px; font-size: 13px; }
+  .file + .file, .note + .note { margin-top: 6px; }
+  .note { font-size: 12.5px; color: var(--muted); }
+
+  footer { display: flex; flex: none; align-items: center; gap: 10px; padding: 12px 20px; }
+  .left { margin-right: auto; font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+  button {
+    display: inline-flex; align-items: center; justify-content: center; gap: 8px; height: 36px; padding: 0 14px;
+    border: 1px solid var(--line); border-radius: 4px; background: var(--raised); color: var(--ink);
+    font: inherit; font-size: 13px; font-weight: 500; cursor: default; transition: transform 150ms var(--ease);
+  }
+  button:active { transform: scale(0.97); }
+  button:focus-visible { outline: 2px solid var(--go); outline-offset: 2px; }
+  .go { border-color: var(--go); background: var(--go); color: var(--on-go); }
+  kbd {
+    padding: 0 4px; border: 1px solid color-mix(in srgb, currentColor 35%, transparent); border-radius: 3px;
+    font: 11px/1.5 ui-monospace, "SF Mono", Menlo, monospace;
+  }
+
+  /* slip: who gets it in the title, the whole text under it */
+  .slip header { position: relative; flex: none; padding: 20px 20px 16px; }
+  .slip .detail { margin-top: 4px; }
+  /* The wash lives in the header's top padding, so no title ever runs under it. */
+  .wash { position: absolute; inset: 0 0 auto; height: 20px; overflow: hidden; color: var(--go); }
+  .body { flex: 1; min-height: 0; padding: 0 20px; overflow: auto; }
+  .row { padding: 12px 0; border-top: 1px solid var(--line); }
+  .row > .text { font-size: 15px; line-height: 1.55; }
+  .time { position: relative; flex: none; height: 4px; overflow: hidden; color: var(--muted); }
+
+  /* chat: a piece of the chat, with what came before */
+  .chat header { display: flex; flex: none; align-items: center; gap: 12px; padding: 12px 16px; border-bottom: 1px solid var(--line); }
+  .chat h1 { font-size: 14.5px; }
+  .who { flex: 1; min-width: 0; }
+  .avatar { flex: none; width: 35px; height: 35px; border: 1px solid var(--line); border-radius: 3px; background: var(--raised); image-rendering: pixelated; }
+  .tag { padding: 4px 6px; border: 1px solid var(--line); border-radius: 3px; font-size: 11.5px; line-height: 1; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .scroll { position: relative; display: flex; flex: 1; min-height: 200px; overflow: hidden; }
+  .paper { position: absolute; inset: 0; color: var(--line); }
+  .bubbles { position: relative; display: flex; flex: 1; flex-direction: column; gap: 8px; padding: 16px; overflow: auto; }
+  .bubbles > :first-child { margin-top: auto; }
+  .bubble {
+    max-width: 80%; padding: 8px 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--raised);
+    line-height: 1.45; transition: background-color 150ms, color 150ms, opacity 150ms;
+  }
+  .in { align-self: flex-start; border-bottom-left-radius: 2px; }
+  .out { align-self: flex-end; border-bottom-right-radius: 2px; }
+  .pending, .subject { border-color: var(--go); background: var(--surface); }
+  .at { float: right; margin: 4px 0 0 12px; font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .chip {
+    display: flex; align-self: flex-end; align-items: center; gap: 6px; padding: 4px 6px; border: 1px solid var(--line);
+    border-radius: 3px; background: var(--surface); font-size: 11.5px; line-height: 1; color: var(--muted);
+  }
+  .bubble .file + .text { margin-top: 8px; }
+  .chip .icon { width: 14px; height: 14px; }
+  .chat footer { padding: 12px; border-top: 1px solid var(--line); }
+  .chat .go { flex: 1; }
+  [data-verdict="approve"] .pending { background: var(--go); color: var(--on-go); }
+  [data-verdict="approve"].danger .subject { opacity: 0.2; }
+
+  /* corner: a card in the top right corner of the screen; holding the button down approves */
+  .corner { padding: 14px; }
+  .corner header { display: flex; flex: none; align-items: flex-start; gap: 10px; }
+  .corner .avatar { width: 28px; height: 28px; }
+  .corner h1 { font-size: 13.5px; }
+  .corner .detail { font-size: 12px; }
+  .more {
+    display: block; flex: none; width: 100%; height: auto; margin-top: 10px; padding: 0; border: 0; background: none;
+    font-weight: 400; line-height: 1.45; text-align: left;
+  }
+  .more:active { transform: none; }
+  .more .text { display: -webkit-box; overflow: hidden; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
+  .more[data-open] .text { display: block; }
+  .corner footer { gap: 8px; padding: 12px 0 0; }
+  .corner footer button { height: 32px; }
+  .hold { position: relative; flex: 1; overflow: hidden; border-color: var(--go); }
+  .hold[data-armed] { color: var(--on-go); }
+  .fill { position: absolute; inset: 0; color: var(--go); }
+  .fill + span { position: relative; }
+</style>
+<body>
+<svg hidden>
+  <symbol id="i-file" viewBox="0 0 16 16"><path d="M4 1.75h5.5l3 3v9.5H4zM9.25 1.75V5h3.25"/></symbol>
+  <symbol id="i-clock" viewBox="0 0 16 16"><circle cx="8" cy="8" r="5.75"/><path d="M8 4.75V8l2.25 1.5"/></symbol>
+  <symbol id="i-mute" viewBox="0 0 16 16"><path d="M4.5 11.5V7a3.5 3.5 0 0 1 7 0v4.5l1 1h-9zM7 14.25h2M2.5 2.5l11 11"/></symbol>
+  <symbol id="i-trash" viewBox="0 0 16 16"><path d="M3 4.5h10M6.25 4.5V2.75h3.5V4.5M4.5 4.5l.5 8.75h6l.5-8.75"/></symbol>
+  <symbol id="i-info" viewBox="0 0 16 16"><circle cx="8" cy="8" r="5.75"/><path d="M8 7.25v3.5M8 5.1v.1"/></symbol>
+</svg>
+<main></main>
+<script type="application/json" id="request">__REQUEST__</script>
+<script>
+const request = JSON.parse(document.getElementById('request').textContent);
+const main = document.querySelector('main');
+const SVG = 'http://www.w3.org/2000/svg';
+
+// Text reaches the page only as text nodes: a message is written by someone else.
+const el = (tag, className, ...children) => {
+  const node = document.createElement(tag);
+  node.className = className;
+  node.append(...children);
+  return node;
+};
+const icon = name => {
+  const svg = document.createElementNS(SVG, 'svg'), use = document.createElementNS(SVG, 'use');
+  svg.setAttribute('class', 'icon');
+  use.setAttribute('href', `#i-${name}`);
+  svg.append(use);
+  return svg;
+};
+
+const BAYER = [0,32,8,40,2,34,10,42,48,16,56,24,50,18,58,26,12,44,4,36,14,46,6,38,60,28,52,20,62,30,54,22,
+  3,35,11,43,1,33,9,41,51,19,59,27,49,17,57,25,15,47,7,39,13,45,5,37,63,31,55,23,61,29,53,21];
+const SHAPES = {
+  down: (x, y) => y,
+  corner: (x, y) => 1 - Math.hypot(1 - x, y) / 0.6,
+};
+// Ordered dither of a density field, in the box's text colour. `fill` draws progress with a dithered edge.
+const draw = canvas => {
+  const box = canvas.parentElement, px = +canvas.dataset.px || 3;
+  const w = Math.ceil(box.clientWidth / px), h = Math.ceil(box.clientHeight / px);
+  if (!w || !h) return;
+  Object.assign(canvas, { width: w, height: h });
+  Object.assign(canvas.style, { width: `${w * px}px`, height: `${h * px}px` });
+  const { shape, from = 0, to = 1, fill } = canvas.dataset;
+  const ctx = canvas.getContext('2d'), image = ctx.createImageData(w, h);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    const u = x / (w - 1 || 1), v = y / (h - 1 || 1);
+    const density = fill === undefined ? +from + (to - from) * SHAPES[shape](u, v) : (fill * 1.25 - u) * 4;
+    if (density > (BAYER[(y & 7) * 8 + (x & 7)] + 0.5) / 64) image.data[(y * w + x) * 4 + 3] = 255;
+  }
+  ctx.putImageData(image, 0, 0);
+  ctx.globalCompositeOperation = 'source-in';
+  ctx.fillStyle = getComputedStyle(canvas).color;
+  ctx.fillRect(0, 0, w, h);
+};
+const resized = new ResizeObserver(entries => entries.forEach(entry => draw(entry.target.firstChild)));
+const dither = (className, data) => {
+  const canvas = el('canvas', 'dither');
+  Object.assign(canvas.dataset, data);
+  const box = el('span', className, canvas);
+  resized.observe(box);
+  return box;
+};
+matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => document.querySelectorAll('.dither').forEach(draw));
+
+// A mirrored pixel face from the chat's name: the same chat always gets the same one.
+const avatar = name => {
+  let hash = 2166136261;
+  for (const char of name) hash = Math.imul(hash ^ char.codePointAt(0), 16777619) >>> 0;
+  const canvas = el('canvas', 'avatar');
+  canvas.width = canvas.height = 7;
+  const ctx = canvas.getContext('2d');
+  ctx.fillStyle = `hsl(${hash % 360} 65% 58%)`;
+  for (let y = 0; y < 7; y++) for (let x = 0; x < 4; x++)
+    if ((hash >>> (y * 4 + x)) & 1) { ctx.fillRect(x, y, 1, 1); ctx.fillRect(6 - x, y, 1, 1); }
+  return canvas;
+};
+
+const mac = navigator.platform.startsWith('Mac');
+// "2026-12-02 14:02" from the daemon: only the time when it is today's.
+const at = stamp => {
+  const date = new Date(stamp.replace(' ', 'T'));
+  const today = date.toDateString() === new Date().toDateString();
+  return date.toLocaleString([], { hour: '2-digit', minute: '2-digit', ...(today ? {} : { day: 'numeric', month: 'short' }) });
+};
+const deny = el('button', '', 'Deny', ...(request.layout === 'corner' ? [] : [el('kbd', '', 'esc')]));
+const approve = el('button', 'go', request.action, el('kbd', '', mac ? '⌘↵' : 'Ctrl ↵'));
+const left = el('span', request.layout === 'slip' ? 'left' : 'tag');
+const hold = el('button', 'hold', dither('fill', { fill: 0, px: 2 }), el('span', '', `Hold to ${request.action.toLowerCase()}`));
+const footer = el('footer', '', ...{ slip: [left, deny, approve], chat: [deny, approve], corner: [deny, hold] }[request.layout]);
+const files = request.files.map(file => el('p', 'file', icon('file'), file));
+const time = dither('time', { fill: 1, px: 2 });
+
+if (request.layout === 'chat') {
+  const bubble = (message, kind) => el('p', `bubble text ${message.out ? 'out' : 'in'} ${kind}`,
+    ...(message.out || message.from === request.chat.name ? [] : [el('span', 'by', message.from)]),
+    message.text, el('span', 'at', at(message.at)));
+  const pending = request.text || files.length
+    ? [el('div', 'bubble out pending', ...files, ...(request.text ? [el('p', 'text', request.text)] : []))] : [];
+  main.append(
+    el('header', '', avatar(request.chat.name),
+      el('div', 'who', el('h1', '', request.chat.name), el('p', 'detail', request.chat.detail)), left),
+    el('div', 'scroll', dither('paper', { shape: 'down', from: 0.03, to: 0.22 }),
+      el('div', 'bubbles', ...request.before.map(message => bubble(message, '')),
+        ...request.subject.map(message => bubble(message, 'subject')), ...pending,
+        ...request.notes.map(note => el('p', 'chip', icon(note.icon), note.text)))),
+    footer);
+} else if (request.layout === 'corner') {
+  const touched = [...request.before, ...request.subject].map(message => message.text);
+  const more = el('button', 'more', el('span', 'text', [...touched, ...request.files, request.text].filter(Boolean).join('\n')));
+  more.title = 'Show all of it';
+  more.addEventListener('click', () => {
+    more.toggleAttribute('data-open');
+    fit();
+  });
+  const detail = [request.chat.detail, ...request.notes.map(note => note.text)].join(' · ');
+  main.append(
+    el('header', '', avatar(request.chat.name),
+      el('div', 'who', el('h1', '', request.title.replace(/\?$/, '')), el('p', 'detail', detail)), left),
+    more, footer);
+} else {
+  const quoted = [...request.before, ...request.subject].map(message =>
+    el('div', 'row', el('span', 'by', `${message.from}, ${at(message.at)}`), el('p', 'text', message.text)));
+  const rows = [
+    ...quoted,
+    ...(request.text ? [el('div', 'row', el('p', 'text', request.text))] : []),
+    ...(files.length ? [el('div', 'row', ...files)] : []),
+    ...(request.notes.length ? [el('div', 'row', ...request.notes.map(note => el('p', 'note', icon(note.icon), note.text)))] : []),
+  ];
+  main.append(
+    el('header', '', dither('wash', { shape: 'corner' }), el('h1', '', request.title), el('p', 'detail', request.chat.detail)),
+    el('div', 'body', ...rows), time, footer);
+}
+main.className = request.layout;
+document.body.classList.toggle('danger', request.danger);
+document.title = request.title;
+main.querySelector('.bubbles')?.scrollTo(0, 1e6);
+
+// The window is drawn for its content: as tall as that, in the upper middle of the screen or in its corner.
+const native = window.webkit?.messageHandlers?.opentg;
+document.documentElement.classList.toggle('native', Boolean(native));
+function fit() {
+  if (innerWidth >= 600) return;
+  main.style.height = 'auto';
+  const height = Math.min(main.offsetHeight, 640);
+  main.style.height = '';
+  if (native) return native.postMessage(height);
+  const outer = height + outerHeight - innerHeight;
+  resizeTo(outerWidth, outer);
+  if (request.layout === 'corner') moveTo(screen.availLeft + screen.availWidth - outerWidth - 16, screen.availTop + 16);
+  else moveTo(screen.availLeft + (screen.availWidth - outerWidth) / 2, screen.availTop + (screen.availHeight - outer) / 3);
+}
+fit();
+
+const deadline = Date.now() + request.seconds * 1000;
+const tick = () => {
+  const seconds = Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
+  const clock = `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
+  left.textContent = { slip: `Denies itself in ${clock}`, chat: `Waiting · ${clock}`, corner: clock }[request.layout];
+  time.firstChild.dataset.fill = seconds / request.seconds;
+  draw(time.firstChild);
+};
+tick();
+const ticking = setInterval(tick, 1000);
+
+// A window that takes the keyboard also takes the keys meant for another one: nothing approves for the first moment.
+const armed = performance.now() + 400;
+let decided = false;
+const decide = verdict => {
+  if (decided || (verdict === 'approve' && performance.now() < armed)) return;
+  decided = true;
+  clearInterval(ticking);
+  document.body.dataset.verdict = verdict;
+  const said = verdict === 'approve' ? 'Approved.' : 'Denied: nothing was done.';
+  // The daemon closes the window as soon as it hears; a browser tab stays, and says so.
+  setTimeout(() => fetch(`${location.pathname}/${verdict}`, { method: 'POST', keepalive: true })
+    .finally(() => footer.replaceChildren(el('span', 'left', `${said} You can close this tab.`))), verdict === 'approve' ? 180 : 0);
+};
+deny.addEventListener('click', () => decide('deny'));
+// Closing the window is an answer too.
+addEventListener('pagehide', () => decided || navigator.sendBeacon(`${location.pathname}/deny`));
+approve.addEventListener('click', () => decide('approve'));
+addEventListener('keydown', event => {
+  if (event.key === 'Escape') decide('deny');
+  if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) decide('approve');
+});
+
+// corner: the button fills while it is held down, and letting go of it full is the approval.
+// A release the page never hears of approves nothing: the next press starts from empty.
+const fill = hold.querySelector('canvas');
+let filled = 0, held = false, last = 0, frame = 0;
+const step = now => {
+  filled = Math.max(0, Math.min(1, filled + (held ? (now - last) / 650 : (last - now) / 180)));
+  last = now;
+  fill.dataset.fill = filled;
+  hold.toggleAttribute('data-armed', filled > 0.42);
+  hold.lastChild.textContent = `${filled === 1 ? 'Release' : 'Hold'} to ${request.action.toLowerCase()}`;
+  draw(fill);
+  if (held ? filled < 1 : filled > 0) frame = requestAnimationFrame(step);
+};
+const press = (down, approves = false) => {
+  if (approves && held && filled === 1) return decide('approve');
+  if (down) filled = 0;
+  held = down;
+  cancelAnimationFrame(frame);
+  last = performance.now();
+  frame = requestAnimationFrame(step);
+};
+hold.addEventListener('pointerdown', () => press(true));
+hold.addEventListener('pointerup', () => press(false, true));
+for (const type of ['pointerleave', 'pointercancel']) hold.addEventListener(type, () => press(false));
+hold.addEventListener('keydown', event => (event.key === ' ' || event.key === 'Enter') && !event.repeat && press(true));
+hold.addEventListener('keyup', () => press(false, true));
+</script>

@@ -1,0 +1,130 @@
+# opentg
+
+Your own Telegram account from the command line, for you and for the coding agents you let use it.
+
+opentg logs in as you (a user session, not a bot), so it reads and writes what you can: private chats, groups,
+channels, forum topics, files, voice messages. Agents drive it like any other CLI, and nothing is sent as you
+without your approval.
+
+```sh
+opentg chats --unread
+opentg messages --chat-id 5550123 --since 2026-12-01
+opentg send --chat-id 5550123 --chat-name "Mario Rossi (@mariorossi)" --text "Ci vediamo giovedì alle 15."
+```
+
+## Install
+
+macOS and Linux.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/B0redDev/opentg/main/install.sh | sh
+```
+
+or with Homebrew:
+
+```sh
+brew tap b0reddev/opentg https://github.com/B0redDev/opentg
+brew install opentg
+```
+
+Then run the setup, in a terminal:
+
+```sh
+opentg setup
+```
+
+It asks where to keep your Telegram session, logs you in with a QR code, and wires the agents it finds on your
+machine. Telegram wants every client to bring its own app: the setup opens <https://my.telegram.org/apps> and asks
+for the `api_id` and `api_hash` you get there.
+
+## What it does
+
+| Reading | |
+| --- | --- |
+| `chats` | Your chats, filtered by name, unread, kind, or who is waiting for an answer |
+| `topics` | The topics of a forum |
+| `messages` | A chat's messages: a date range, around a message, one topic |
+| `search` | Messages by text, in one chat or everywhere |
+| `wait` | Blocks until someone answers in a chat |
+| `download` | Saves the file of a message |
+| `transcribe` | Turns a voice or video message into text |
+
+| Writing | |
+| --- | --- |
+| `send` | Text and files, replies, scheduled and silent messages |
+| `draft` | Leaves text as the chat's draft, unsent, for you to finish |
+| `edit`, `delete`, `forward`, `react`, `mark-read` | |
+
+Every command takes its arguments as flags: `opentg send --help`. `--text -` reads the text from stdin.
+`opentg mcp` serves the same tools to MCP clients.
+
+A daemon holds the session in memory, so commands answer at once; it starts on the first command and
+`opentg daemon stop` ends it.
+
+## Who approves a write
+
+You choose at setup, and change it later with `opentg setup --writes <policy>`:
+
+| Policy | Before a message goes out as you |
+| --- | --- |
+| `dialog` (default) | opentg opens a window that shows it and waits for you |
+| `agent` | only your agent's own permission prompt, which the setup wires |
+| `draft` | nothing is ever sent: agents can only leave drafts |
+| `readonly` | agents write nothing |
+
+The policy lives in the daemon, so it holds for anything that talks to it: a script, an MCP client, an agent that
+found a way around its own prompt.
+
+The window comes in three layouts, `opentg setup --window slip|chat|corner`:
+
+- **slip**: who gets the message in the title and the whole text under it. `esc` denies, `⌘↵` approves.
+- **chat**: the message in its chat, after the last ones there.
+- **corner**: a small card at the top right of the screen that leaves the keyboard where it is; you hold its button
+  down to approve.
+
+Closing the window is a no, and so are two minutes without an answer. On macOS the window is a native one without a
+frame; on Linux it is a Chromium app window when a Chromium browser is installed, a tab of your browser otherwise.
+
+Whatever the policy:
+
+- a write names its chat twice, by id and by name, and is refused when the two disagree;
+- the chat where Telegram sends login codes can't be read;
+- every write is logged, and more than 30 in an hour are refused.
+
+## Agents
+
+`opentg setup` finds omp, Claude Code and Codex, gives each the opentg skill, and adds the rules that make it ask
+you before `send`, `edit`, `delete`, `forward`, `react` and `mark-read`. Pick them yourself with
+`--agents omp,claude,codex` or `--agents none`. `opentg doctor` tells you what is wired and what is not.
+
+## Where the session is kept
+
+Whoever has the session can act as you, so it never sits in a plain config file unless you ask for that:
+
+- `keychain`: the system keychain (macOS Keychain, libsecret on Linux);
+- `1password`: an item in a vault, through the `op` command (`--vault`, `--item`, `--account`);
+- `file`: a file only you can read, for machines with neither.
+
+`opentg auth logout` ends the Telegram session and forgets it.
+
+## Voice messages
+
+`transcribe` runs a speech-to-text command of yours on the audio file and prints what it says. It uses
+[Hex](https://github.com/anomalyco/hex) when installed; set `"transcribe"` in the config to any command that takes an
+audio file as its last argument.
+
+## Development
+
+```sh
+bun install
+bun run check
+bun test
+bun src/cli.ts doctor
+```
+
+Built with [mtcute](https://mtcute.dev) on [Bun](https://bun.sh). `OPENTG_HOME` moves the config and the daemon's
+state, which is how the tests stay away from yours.
+
+## License
+
+MIT

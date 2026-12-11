@@ -1,0 +1,29 @@
+// The part of omp's extension API used here; omp provides the real one when it loads this file.
+interface ApprovalRequest {
+  answerable: boolean
+  toolName: string
+  approvalId: string
+  prompt: { full: string }
+  signal?: AbortSignal
+}
+interface Context {
+  ui: { select(title: string, options: string[], dialog?: { signal?: AbortSignal }): Promise<string | undefined> }
+  resolveToolApproval(approvalId: string, answer: 'once' | 'deny'): boolean
+}
+interface Extensions {
+  on(event: 'tool_approval_requested', handler: (event: ApprovalRequest, ctx: Context) => Promise<void>): void
+}
+
+const WRITE_COMMAND = /\bopentg\s+(send|edit|delete|forward|react|mark-read)\b/
+
+// omp's own approval prompt cuts a command or a tool's arguments to one row: a long message would be
+// approved on its first line. This asks with the whole text instead, for Telegram writes only.
+export default function (pi: Extensions) {
+  pi.on('tool_approval_requested', async (event, ctx) => {
+    const telegram =
+      event.toolName.startsWith('mcp__telegram_') || (event.toolName === 'bash' && WRITE_COMMAND.test(event.prompt.full))
+    if (!event.answerable || !telegram) return
+    const choice = await ctx.ui.select(event.prompt.full, ['Approve', 'Deny'], { signal: event.signal })
+    ctx.resolveToolApproval(event.approvalId, choice === 'Approve' ? 'once' : 'deny')
+  })
+}

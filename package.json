@@ -1,0 +1,22 @@
+{
+  "name": "opentg",
+  "version": "0.2.0",
+  "type": "module",
+  "bin": {
+    "opentg": "src/cli.ts"
+  },
+  "scripts": {
+    "check": "tsc --noEmit",
+    "test": "bun test"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "@mtcute/bun": "^0.32.9",
+    "uqr": "^0.1.3",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.4.5",
+    "typescript": "^7.0.2"
+  }
+}

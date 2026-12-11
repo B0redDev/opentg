@@ -1,0 +1,92 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    # macOS, so that the darwin binaries come out signed; the Linux ones cross-compile from here.
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
+      - run: bun install --frozen-lockfile
+      - run: bun run check
+      - run: bun test
+      - name: Build
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          test "$version" = "$(jq -r .version package.json)"
+          mkdir dist
+          for target in darwin-arm64 darwin-x64 linux-x64 linux-arm64; do
+            mkdir -p "build/$target"
+            bun build --compile --minify --target "bun-$target" --define "OPENTG_BUILD=\"$version\"" src/cli.ts --outfile "build/$target/opentg"
+            tar -czf "dist/opentg-$target.tar.gz" -C "build/$target" opentg
+          done
+          (cd dist && shasum -a 256 *.tar.gz > checksums.txt)
+          ./build/darwin-arm64/opentg --version
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/* --generate-notes
+      - name: Update the Homebrew formula
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          sum() { grep " opentg-$1.tar.gz\$" dist/checksums.txt | cut -d' ' -f1; }
+          url="https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}"
+          git fetch origin main
+          git checkout -B main origin/main
+          mkdir -p Formula
+          cat > Formula/opentg.rb <<EOF
+          class Opentg < Formula
+            desc "Your own Telegram account from the command line, for you and your agents"
+            homepage "https://github.com/${GITHUB_REPOSITORY}"
+            version "$version"
+            license "MIT"
+
+            on_macos do
+              on_arm do
+                url "$url/opentg-darwin-arm64.tar.gz"
+                sha256 "$(sum darwin-arm64)"
+              end
+              on_intel do
+                url "$url/opentg-darwin-x64.tar.gz"
+                sha256 "$(sum darwin-x64)"
+              end
+            end
+
+            on_linux do
+              on_arm do
+                url "$url/opentg-linux-arm64.tar.gz"
+                sha256 "$(sum linux-arm64)"
+              end
+              on_intel do
+                url "$url/opentg-linux-x64.tar.gz"
+                sha256 "$(sum linux-x64)"
+              end
+            end
+
+            def install
+              bin.install "opentg"
+            end
+
+            def caveats
+              "Run \`opentg setup\` to log in and wire your agents."
+            end
+
+            test do
+              assert_match version.to_s, shell_output("#{bin}/opentg --version")
+            end
+          end
+          EOF
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/opentg.rb
+          git commit -m "chore: formula for $GITHUB_REF_NAME"
+          git push origin main
