@@ -67,8 +67,10 @@ jobs:
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" dist/* --generate-notes
+        # A tag like v0.3.0-rc.1 is a prerelease: the installers take only the latest release, and Homebrew keeps its formula.
+        run: gh release create "$GITHUB_REF_NAME" dist/* --generate-notes ${{ contains(github.ref_name, '-') && '--prerelease' || '' }}
       - name: Update the Homebrew formula
+        if: ${{ !contains(github.ref_name, '-') }}
         run: |
           version="${GITHUB_REF_NAME#v}"
           sum() { grep " opentg-$1.tar.gz\$" dist/checksums.txt | cut -d' ' -f1; }
