@@ -51,7 +51,11 @@ has checked yet.
   next to `opentg`; `install.sh` and the formula install both; `ci.yml` runs clippy on the window; the README says
   where the window comes from. The release profile strips and uses LTO: 12.5 MB on linux-x64, against 21.7.
   Checked locally: the packing and `install.sh` (from a `file://` copy of a release), the lookup beside a compiled
-  binary, and the page taking over with no display. Not yet run on GitHub: the first tag will be the test.
+  binary, and the page taking over with no display.
+- Released as the prerelease `v0.3.0-rc.1`: a tag with a dash is published as a prerelease, so the installers keep
+  taking `v0.2.0`, and the Homebrew formula is left alone. All five packages came out with both programs, for the
+  right architectures; the linux-x64 and windows-x64 ones ran here (`--version`, `deny` when the time is up). The
+  next real release sets `package.json` back to a plain version, such as `0.3.0`, and tags it from `main`.
 - Seen on Linux (WSL2, GTK 4.22): all three layouts drawn as in `docs/`, light and dark; a long chat capped at 640
   and scrolled to its end; the countdown printing `deny`; a 500 ms hold not approving and a full one approving; a
   Cmd+Enter in the first 400 ms ignored and one after it approving; the daemon spawning the real binary and killing
@@ -72,7 +76,7 @@ has checked yet.
   on top, the corner at the top right, `deny` when its time is up; a compiled `opentg.exe` that starts its daemon,
   finds `opentg-window.exe` beside it, and `install.ps1` from a local copy of a release (installing over itself,
   refusing a bad checksum). Credential Manager keeps up to about 1200 characters: a session is about 550.
-- Next: the macOS check above; then a release, watching the `window` jobs.
+- Next: the macOS check above, with the darwin package of `v0.3.0-rc.1`; then the merge and a real release.
 
 ## Plan
 
