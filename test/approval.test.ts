@@ -9,7 +9,7 @@ const request: Approval = {
   chat: { name: 'Mario Rossi', detail: '@mariorossi · private chat' },
   before: [],
   subject: [],
-  text: 'ciao',
+  text: 'hello',
   files: [],
   notes: [],
 }

@@ -9,7 +9,7 @@ without your approval.
 ```sh
 opentg chats --unread
 opentg messages --chat-id 5550123 --since 2026-12-01
-opentg send --chat-id 5550123 --chat-name "Mario Rossi (@mariorossi)" --text "Ci vediamo giovedì alle 15."
+opentg send --chat-id 5550123 --chat-name "Mario Rossi (@mariorossi)" --text "See you Thursday at 3."
 ```
 
 ## Install

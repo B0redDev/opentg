@@ -36,7 +36,7 @@ const message = (id: number, text: string, extra: object = {}) => ({
 
 const dialog = (peer: object, extra: object = {}) => ({
   peer,
-  lastMessage: message(1, 'ciao'),
+  lastMessage: message(1, 'hello'),
   isUnread: false,
   unreadCount: 0,
   unreadMentionsCount: 0,
@@ -86,27 +86,27 @@ const labels = (table: string) =>
 
 test('a write is refused when chat_name is not the name behind chat_id', async () => {
   const { calls, run } = fake()
-  const attempt = run.telegram_send({ chat_id: 42, chat_name: 'Maria Rossi', text: 'ciao' })
+  const attempt = run.telegram_send({ chat_id: 42, chat_name: 'Maria Rossi', text: 'hello' })
   await expect(attempt).rejects.toThrow(`Chat 42 is "${MARIO}"`)
   expect(calls).toEqual([])
 })
 
 test('a write with the exact label is sent once, to that chat', async () => {
   const { calls, run } = fake()
-  expect(await run.telegram_send({ chat_id: 42, chat_name: MARIO, text: 'ciao' })).toBe(`Sent #7 to ${MARIO}.`)
-  expect(calls).toEqual([['sendText', 42, 'ciao', { replyTo: undefined, silent: undefined, schedule: undefined }]])
+  expect(await run.telegram_send({ chat_id: 42, chat_name: MARIO, text: 'hello' })).toBe(`Sent #7 to ${MARIO}.`)
+  expect(calls).toEqual([['sendText', 42, 'hello', { replyTo: undefined, silent: undefined, schedule: undefined }]])
 })
 
 test('a schedule in the past or unreadable sends nothing', async () => {
   const { calls, run } = fake()
-  for (const schedule of ['2020-01-01T09:00', 'domani'])
-    await expect(run.telegram_send({ chat_id: 42, chat_name: MARIO, text: 'ciao', schedule })).rejects.toThrow('future')
+  for (const schedule of ['2020-01-01T09:00', 'tomorrow'])
+    await expect(run.telegram_send({ chat_id: 42, chat_name: MARIO, text: 'hello', schedule })).rejects.toThrow('future')
   expect(calls).toEqual([])
 })
 
 test('writes stop at the hourly ceiling', async () => {
   const { calls, run } = fake()
-  const send = () => run.telegram_send({ chat_id: 42, chat_name: MARIO, text: 'ciao' })
+  const send = () => run.telegram_send({ chat_id: 42, chat_name: MARIO, text: 'hello' })
   for (let i = 0; i < 30; i++) await send()
   await expect(send()).rejects.toThrow('30 writes in the last hour')
   expect(calls).toHaveLength(30)
@@ -115,11 +115,11 @@ test('writes stop at the hourly ceiling', async () => {
 test('a draft the user is writing is not overwritten unless asked', async () => {
   const busy = { getPeerDialogs: async () => [dialog(mario, { draftMessage: { text: 'sto scrivendo' } })] }
   const { calls, run } = fake(busy)
-  const draft = { chat_id: 42, chat_name: MARIO, text: 'bozza' }
+  const draft = { chat_id: 42, chat_name: MARIO, text: 'a draft' }
   await expect(run.telegram_draft(draft)).rejects.toThrow('already holds a draft')
   expect(calls).toEqual([])
   await run.telegram_draft({ ...draft, replace: true })
-  expect(calls).toEqual([['saveDraft', 42, { message: 'bozza', replyTo: undefined }]])
+  expect(calls).toEqual([['saveDraft', 42, { message: 'a draft', replyTo: undefined }]])
 })
 
 test('the chat with Telegram login codes cannot be read by any tool', async () => {
@@ -182,11 +182,11 @@ test('a forum topic is read on its own, with its read mark; naming the topic is 
       calls.push(['searchMessages', params])
       return [inTopic(53, 'ok', 52), inTopic(52, 'domanda', 50)]
     },
-    getPeerDialogs: async () => [dialog(chat(-9, 'Forum di prova', 'supergroup'))],
+    getPeerDialogs: async () => [dialog(chat(-9, 'Test forum', 'supergroup'))],
     getForumTopicsById: async () => [{ title: 'Deploy', lastReadIngoing: 52 }],
   })
   expect((await run.telegram_messages({ chat_id: -9, topic_id: 50 })).split('\n').slice(1)).toEqual([
-    'Chat -9 Forum di prova, topic "Deploy": 2 messages, oldest first.',
+    'Chat -9 Test forum, topic "Deploy": 2 messages, oldest first.',
     '#52 2026-12-11 10:30 Mario Rossi: domanda',
     '--- unread ---',
     '#53 2026-12-11 10:30 Mario Rossi (reply to #52 «domanda»): ok',
@@ -206,9 +206,9 @@ test('a wait returns when a message arrives, and updates flow only meanwhile', a
   const waiting = run.telegram_wait({ chat_id: 42, after_id: 1, timeout: 20 })
   await looked.promise
   expect(calls).toEqual([['startUpdatesLoop']])
-  history = [message(2, 'eccomi')]
-  arrive(message(2, 'eccomi', { chat: mario }))
-  expect((await waiting).split('\n')[1]).toBe('#2 2026-12-11 10:30 Mario Rossi: eccomi')
+  history = [message(2, 'here I am')]
+  arrive(message(2, 'here I am', { chat: mario }))
+  expect((await waiting).split('\n')[1]).toBe('#2 2026-12-11 10:30 Mario Rossi: here I am')
   expect(calls).toEqual([['startUpdatesLoop'], ['stopUpdatesLoop']])
 })
 
@@ -227,7 +227,7 @@ test('with the dialog policy a write waits for the user, and a no sends nothing'
   const asked: Approval[] = []
   const ask = async (request: Approval) => asked.push(request) < 0
   const denied = fake({}, { writes: 'dialog', ask })
-  const message = { chat_id: 42, chat_name: MARIO, text: 'ciao\nseconda riga', silent: true }
+  const message = { chat_id: 42, chat_name: MARIO, text: 'hello\nsecond line', silent: true }
   await expect(denied.run.telegram_send(message)).rejects.toThrow('did not approve')
   expect(denied.calls).toEqual([])
   expect(asked).toEqual([
@@ -239,13 +239,13 @@ test('with the dialog policy a write waits for the user, and a no sends nothing'
       chat: { name: 'Mario Rossi', detail: '@mariorossi · private chat' },
       before: [],
       subject: [],
-      text: 'ciao\nseconda riga',
+      text: 'hello\nsecond line',
       files: [],
       notes: [{ icon: 'mute', text: 'Silent: it arrives without a sound' }],
     },
   ])
 
-  await denied.run.telegram_draft({ chat_id: 42, chat_name: MARIO, text: 'bozza' })
+  await denied.run.telegram_draft({ chat_id: 42, chat_name: MARIO, text: 'a draft' })
   expect(asked).toHaveLength(1)
 
   const approved = fake({}, { writes: 'dialog', ask: async () => true })
@@ -256,32 +256,32 @@ test('the window shows the messages a write touches and, laid out as a chat, wha
   const asked: Approval[] = []
   const { run } = fake(
     {
-      getMessages: async (_chat: number, ids: number[]) => ids.map(id => message(id, `testo ${id}`)),
-      getHistory: async () => [message(9, 'ultimo'), message(8, 'penultimo')],
+      getMessages: async (_chat: number, ids: number[]) => ids.map(id => message(id, `text ${id}`)),
+      getHistory: async () => [message(9, 'last'), message(8, 'second to last')],
       deleteMessagesById: async () => {},
     },
     { writes: 'dialog', window: 'chat', ask: async request => asked.push(request) > 0 },
   )
   await run.telegram_delete({ chat_id: 42, chat_name: MARIO, message_ids: [3, 4] })
-  await run.telegram_send({ chat_id: 42, chat_name: MARIO, text: 'ciao', reply_to: 5 })
-  await run.telegram_send({ chat_id: 42, chat_name: MARIO, text: 'ciao' })
+  await run.telegram_send({ chat_id: 42, chat_name: MARIO, text: 'hello', reply_to: 5 })
+  await run.telegram_send({ chat_id: 42, chat_name: MARIO, text: 'hello' })
   const texts = (bubbles: Approval['before']) => bubbles.map(bubble => bubble.text)
   expect(asked.map(({ title, danger, before, subject }) => [title, danger, texts(before), texts(subject)])).toEqual([
-    ['Delete 2 messages in Mario Rossi?', true, [], ['testo 3', 'testo 4']],
-    ['Send to Mario Rossi?', false, ['testo 5'], []],
-    ['Send to Mario Rossi?', false, ['penultimo', 'ultimo'], []],
+    ['Delete 2 messages in Mario Rossi?', true, [], ['text 3', 'text 4']],
+    ['Send to Mario Rossi?', false, ['text 5'], []],
+    ['Send to Mario Rossi?', false, ['second to last', 'last'], []],
   ])
-  await expect(run.telegram_send({ chat_id: 777000, chat_name: MARIO, text: 'ciao' })).rejects.toThrow('blocked')
+  await expect(run.telegram_send({ chat_id: 777000, chat_name: MARIO, text: 'hello' })).rejects.toThrow('blocked')
 })
 
 test('the draft and read-only policies refuse to send, whatever the caller asks', async () => {
   const drafts = fake({}, { writes: 'draft' })
-  await expect(drafts.run.telegram_send({ chat_id: 42, chat_name: MARIO, text: 'ciao' })).rejects.toThrow('drafts only')
-  await drafts.run.telegram_draft({ chat_id: 42, chat_name: MARIO, text: 'bozza' })
-  expect(drafts.calls).toEqual([['saveDraft', 42, { message: 'bozza', replyTo: undefined }]])
+  await expect(drafts.run.telegram_send({ chat_id: 42, chat_name: MARIO, text: 'hello' })).rejects.toThrow('drafts only')
+  await drafts.run.telegram_draft({ chat_id: 42, chat_name: MARIO, text: 'a draft' })
+  expect(drafts.calls).toEqual([['saveDraft', 42, { message: 'a draft', replyTo: undefined }]])
 
   const readonly = fake({}, { writes: 'readonly' })
-  await expect(readonly.run.telegram_draft({ chat_id: 42, chat_name: MARIO, text: 'bozza' })).rejects.toThrow('read only')
+  await expect(readonly.run.telegram_draft({ chat_id: 42, chat_name: MARIO, text: 'a draft' })).rejects.toThrow('read only')
   expect(readonly.calls).toEqual([])
 })
 

@@ -42,19 +42,19 @@ and `send`.
 ## Writing
 
 ```sh
-opentg send --chat-id 42 --chat-name "Mario Rossi (@mariorossi)" --text "Ciao, fatto."
-opentg send --chat-id 42 --chat-name "Mario Rossi (@mariorossi)" --files /abs/report.pdf --text "Ecco il report"
+opentg send --chat-id 42 --chat-name "Mario Rossi (@mariorossi)" --text "Hi, done."
+opentg send --chat-id 42 --chat-name "Mario Rossi (@mariorossi)" --files /abs/report.pdf --text "Here is the report"
 opentg send --chat-id 42 --chat-name "Mario Rossi (@mariorossi)" --reply-to 7 --schedule 2026-12-24T09:00 --text "Auguri"
-opentg draft --chat-id 42 --chat-name "Mario Rossi (@mariorossi)" --text "Bozza da rivedere"
+opentg draft --chat-id 42 --chat-name "Mario Rossi (@mariorossi)" --text "A draft to review"
 ```
 
 For a text of several lines, pass `--text -` and the text on stdin:
 
 ```sh
 opentg send --chat-id 42 --chat-name "Mario Rossi (@mariorossi)" --text - <<'EOF'
-Prima riga.
+First line.
 
-Seconda riga.
+Second line.
 EOF
 ```
 

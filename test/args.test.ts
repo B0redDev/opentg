@@ -3,10 +3,10 @@ import { help, parse } from '../src/args.ts'
 import { tools } from '../src/tools.ts'
 
 test('flags become the arguments of the tool, typed as its schema says', () => {
-  const argv = ['--chat-id', '-1001234', '--chat-name', 'Gruppo di prova', '--files', '/a.pdf', '--files', '/b.pdf', '--silent']
+  const argv = ['--chat-id', '-1001234', '--chat-name', 'Test group', '--files', '/a.pdf', '--files', '/b.pdf', '--silent']
   expect(parse(tools.telegram_send, argv)).toEqual({
     chat_id: -1001234,
-    chat_name: 'Gruppo di prova',
+    chat_name: 'Test group',
     files: ['/a.pdf', '/b.pdf'],
     silent: true,
   })

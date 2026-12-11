@@ -451,6 +451,7 @@ export function handlers(tg: TelegramClient, me: string, options: Options = {}):
     }),
 
     telegram_transcribe: tool(tools.telegram_transcribe.input, async ({ chat_id, message_id }) => {
+      readable(chat_id)
       const transcriber = options.transcribe ?? (Bun.which('hex') ? 'hex transcribe' : undefined)
       if (!transcriber)
         throw new Error(
