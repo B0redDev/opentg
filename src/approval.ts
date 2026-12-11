@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
-import { join } from 'node:path'
-import page from './approve.html.txt' with { type: 'text' }
+import { existsSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import approvePage from './approve.html.txt' with { type: 'text' }
 import { HOME } from './paths.ts'
 import frameless from './window.js.txt' with { type: 'text' }
 
@@ -36,6 +37,14 @@ interface Shown {
 }
 export type Show = (url: string, layout: Approval['layout']) => Shown
 
+interface Asked {
+  /** The user's answer: false when they close the window. */
+  answer: Promise<boolean>
+  close(): void
+}
+/** Puts a request in front of the user, who has `seconds` to answer it. */
+export type Window = (request: Approval, seconds: number) => Asked
+
 const SECONDS = 120
 const WIDTH = { slip: 480, chat: 420, corner: 340 }
 
@@ -63,19 +72,25 @@ const show: Show = (url, layout) => {
   return { closed: window.exited, close: () => window.kill() }
 }
 
-// One window at a time: the user answers one question at a time.
-let turn: Promise<unknown> = Promise.resolve()
+/** `opentg-window`, the native window: the request as JSON on its stdin, `approve` or `deny` on its stdout. */
+export const native =
+  (path: string): Window =>
+  (request, seconds) => {
+    const stdin = Buffer.from(JSON.stringify({ ...request, seconds }))
+    const window = Bun.spawn([path], { stdin, stdout: 'pipe', stderr: 'inherit' })
+    // No line, or a crash, is a no.
+    const answer = new Response(window.stdout).text().then(said => said.trim() === 'approve')
+    return { answer, close: () => window.kill() }
+  }
 
-/**
- * Shows a write to the user and resolves to whether they approved it.
- * Closing the window is a no, and so are two minutes without an answer.
- */
-export function ask(request: Approval, open: Show = show, expired?: AbortSignal): Promise<boolean> {
-  const asked = turn.then(async () => {
+/** The page, served on loopback to the window `open` shows; only its own address can answer. */
+export const page =
+  (open: Show = show): Window =>
+  (request, seconds) => {
     const token = randomUUID()
     const answer = Promise.withResolvers<boolean>()
-    const json = JSON.stringify({ ...request, seconds: SECONDS }).replaceAll('<', '\\u003c')
-    const html = page.replace('__REQUEST__', () => json)
+    const json = JSON.stringify({ ...request, seconds }).replaceAll('<', '\\u003c')
+    const html = approvePage.replace('__REQUEST__', () => json)
     const server = Bun.serve({
       hostname: '127.0.0.1',
       port: 0,
@@ -89,17 +104,44 @@ export function ask(request: Approval, open: Show = show, expired?: AbortSignal)
         return new Response()
       },
     })
+    const window = open(`http://127.0.0.1:${server.port}/${token}`, request.layout)
+    window.closed.then(() => answer.resolve(false))
+    return {
+      answer: answer.promise,
+      close() {
+        window.close()
+        void server.stop()
+      },
+    }
+  }
+
+/** The native window when it is installed, next to opentg or on PATH; the page otherwise. */
+function installed(): Window {
+  const beside = join(dirname(process.execPath), process.platform === 'win32' ? 'opentg-window.exe' : 'opentg-window')
+  const path = existsSync(beside) ? beside : Bun.which('opentg-window')
+  return path ? native(path) : page()
+}
+
+// One window at a time: the user answers one question at a time.
+let turn: Promise<unknown> = Promise.resolve()
+
+/**
+ * Shows a write to the user and resolves to whether they approved it.
+ * Closing the window is a no, and so are two minutes without an answer.
+ */
+export function ask(request: Approval, window: Window = installed(), expired?: AbortSignal): Promise<boolean> {
+  const asked = turn.then(async () => {
+    const answer = Promise.withResolvers<boolean>()
     const deny = () => answer.resolve(false)
     const late = expired ?? AbortSignal.timeout(SECONDS * 1000)
     late.addEventListener('abort', deny)
-    const window = open(`http://127.0.0.1:${server.port}/${token}`, request.layout)
-    window.closed.then(deny)
+    const shown = window(request, SECONDS)
+    shown.answer.then(answer.resolve, deny)
     try {
       return await answer.promise
     } finally {
       late.removeEventListener('abort', deny)
-      window.close()
-      void server.stop()
+      shown.close()
     }
   })
   turn = asked.catch(() => {})
