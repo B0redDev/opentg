@@ -2,7 +2,7 @@ import { expect, test } from 'bun:test'
 import { chmodSync, mkdtempSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { type Approval, ask, native, page, type Show } from '../src/approval.ts'
+import { type Approval, ask, native, page, type Show, type Window } from '../src/approval.ts'
 
 const request: Approval = {
   layout: 'slip',
@@ -70,16 +70,26 @@ test('a second write waits for the answer to the first', async () => {
   expect(await Promise.all(answers)).toEqual([false, true])
 })
 
-test('the native window gets the request on its stdin, and anything but its approval is a no', async () => {
+test('the native window gets the request on its stdin; one that cannot open leaves the question to the page', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'opentg-window-'))
+  let instead = 0
+  const page: Window = () => ({ answer: Promise.resolve(++instead > 0), close() {} })
   const fake = (name: string, script: string) => {
     const path = join(dir, name)
     writeFileSync(path, `#!/bin/sh\n${script}\n`)
     chmodSync(path, 0o755)
-    return native(path)
+    return native(path, page)
   }
   const reads = fake('reads', `grep -q '"seconds":120' && echo approve || echo deny`)
   expect(await ask(request, reads, never)).toBe(true)
-  expect(await ask(request, fake('crashes', 'exit 1'), never)).toBe(false)
   expect(await ask(request, fake('denies', 'echo deny'), never)).toBe(false)
+  expect(instead).toBe(0)
+  expect(await ask(request, fake('fails', 'exit 1'), never)).toBe(true)
+  expect(instead).toBe(1)
+
+  // Closed when its time is up: a no, and no page after it.
+  const waiting = fake('waits', 'exec sleep 5')(request, 120)
+  waiting.close()
+  expect(await waiting.answer).toBe(false)
+  expect(instead).toBe(1)
 })

@@ -1,7 +1,7 @@
 //! `opentg-window`: shows one write to the user and prints their answer.
 //!
 //! The request is JSON on stdin (the daemon's `Approval`, plus `seconds`); the answer is one line on stdout,
-//! `approve` or `deny`. Anything else the daemon sees (no line, a crash) is a deny.
+//! `approve` or `deny`. Without a line (no display, a crash) the daemon asks with its page instead.
 
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 

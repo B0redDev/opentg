@@ -72,15 +72,32 @@ const show: Show = (url, layout) => {
   return { closed: window.exited, close: () => window.kill() }
 }
 
-/** `opentg-window`, the native window: the request as JSON on its stdin, `approve` or `deny` on its stdout. */
+/**
+ * `opentg-window`, the native window: the request as JSON on its stdin, `approve` or `deny` on its stdout.
+ * When it ends without a line (no GTK 4.14 or no display on Linux, a crash), `otherwise` asks instead.
+ */
 export const native =
-  (path: string): Window =>
+  (path: string, otherwise: Window = page()): Window =>
   (request, seconds) => {
     const stdin = Buffer.from(JSON.stringify({ ...request, seconds }))
     const window = Bun.spawn([path], { stdin, stdout: 'pipe', stderr: 'inherit' })
-    // No line, or a crash, is a no.
-    const answer = new Response(window.stdout).text().then(said => said.trim() === 'approve')
-    return { answer, close: () => window.kill() }
+    let closed = false
+    let instead: Asked | undefined
+    const answer = new Response(window.stdout).text().then(said => {
+      const line = said.trim()
+      if (line === 'approve' || line === 'deny') return line === 'approve'
+      if (closed) return false
+      instead = otherwise(request, seconds)
+      return instead.answer
+    })
+    return {
+      answer,
+      close() {
+        closed = true
+        window.kill()
+        instead?.close()
+      },
+    }
   }
 
 /** The page, served on loopback to the window `open` shows; only its own address can answer. */
