@@ -29,10 +29,16 @@ has checked yet.
 ## State
 
 - `main` is released as `v0.2.0` (binaries, `install.sh`, Homebrew formula). Nothing on `main` is half done.
-- This branch adds `window/`: the app `nsh init window --template rust` generates (a counter), untouched apart from
-  three scaffold files removed. It builds with `cargo build --manifest-path window/Cargo.toml` (47 s the first
-  time on an M-series Mac) and has not been run yet.
-- Nothing of the real window is written yet.
+- This branch adds `window/`, the Rust app (`cargo build --manifest-path window/Cargo.toml`, 47 s the first time
+  on an M-series Mac). Try it with a request on stdin: `window/target/debug/opentg-window < request.json`.
+- Written: reading the request, the answer on stdout, the `slip` layout without icons (title, text, files, notes,
+  the dithered wash and countdown bar, Deny and Approve, Escape and Cmd+Enter, the countdown that denies).
+- Seen on macOS, by its bounds only (no screenshot was possible): the window opens frameless at 480 × 246, as tall
+  as its content, above the other windows, and prints `deny` when the countdown ends. It did not come up focused.
+- Nobody has looked at it yet: check how it is drawn first (NSH tests can run headless, see `nsh test` and
+  `nsh_testing`), then why it does not take the focus (`activate`, the `Accessory` policy in `src/main.rs`).
+- Not written: icons, the `chat` and `corner` layouts, today-only times, the 400 ms before a key may approve, the
+  daemon side.
 
 ## Plan
 
