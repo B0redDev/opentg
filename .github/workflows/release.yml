@@ -17,6 +17,7 @@ jobs:
           - { target: darwin-x64, runner: macos-latest, rust: x86_64-apple-darwin }
           - { target: linux-x64, runner: ubuntu-24.04, rust: x86_64-unknown-linux-gnu }
           - { target: linux-arm64, runner: ubuntu-24.04-arm, rust: aarch64-unknown-linux-gnu }
+          - { target: windows-x64, runner: windows-latest, rust: x86_64-pc-windows-msvc, exe: .exe }
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v5
@@ -27,12 +28,12 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: opentg-window-${{ matrix.target }}
-          path: window/target/${{ matrix.rust }}/release/opentg-window
+          path: window/target/${{ matrix.rust }}/release/opentg-window${{ matrix.exe }}
           if-no-files-found: error
 
   release:
     needs: window
-    # macOS, so that the darwin binaries come out signed; the Linux ones cross-compile from here.
+    # macOS, so that the darwin binaries come out signed; the Linux and Windows ones cross-compile from here.
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v5
@@ -57,7 +58,11 @@ jobs:
             install -m 755 "window-builds/opentg-window-$target/opentg-window" "build/$target/opentg-window"
             tar -czf "dist/opentg-$target.tar.gz" -C "build/$target" opentg opentg-window
           done
-          (cd dist && shasum -a 256 *.tar.gz > checksums.txt)
+          mkdir -p build/windows-x64
+          bun build --compile --minify --target bun-windows-x64 --define "OPENTG_BUILD=\"$version\"" src/cli.ts --outfile build/windows-x64/opentg.exe
+          cp window-builds/opentg-window-windows-x64/opentg-window.exe build/windows-x64/
+          (cd build/windows-x64 && zip -q ../../dist/opentg-windows-x64.zip opentg.exe opentg-window.exe)
+          (cd dist && shasum -a 256 *.tar.gz *.zip > checksums.txt)
           ./build/darwin-arm64/opentg --version
       - name: Publish
         env:

@@ -58,7 +58,21 @@ has checked yet.
   it when its time is up.
 - Seen on macOS, before this round and by its bounds only: the window opened frameless and on top, but not focused.
   Check that first (`activate`, the `Accessory` policy in `src/main.rs`).
-- Next: the macOS check above; then a release, watching the `window` jobs; then plan step 5.
+- Written, Windows (plan step 5): the state directory in `%APPDATA%\opentg`; `explorer` opens addresses; a
+  hidden answer read by PowerShell's `Read-Host -AsSecureString`; the daemon started with `windowsHide`; a compiled
+  binary recognised by its `B:/~BUN/` path; `windows-x64` in the release (`opentg.exe` and `opentg-window.exe` in a
+  zip); `install.ps1`, into `%LOCALAPPDATA%\Programs\opentg` and the user's PATH, stopping an earlier daemon
+  first; CI's checks and clippy on `windows-latest` too.
+- The transport needed no change: Bun 1.4.5 serves and fetches over AF_UNIX sockets on Windows (only named pipes
+  fail), so the daemon keeps its socket in the state directory, which only the user can open.
+- The agents needed no change either: omp, Claude Code and Codex keep their files under the home folder on Windows
+  too, and their tests pass there.
+- Seen on Windows 11 (from WSL, with its own Bun and Rust): `bun test` (26 pass, 1 skipped: its fake windows are
+  shell scripts) and clippy clean; `opentg-window.exe` built with MSVC, drawn right in all three layouts, frameless,
+  on top, the corner at the top right, `deny` when its time is up; a compiled `opentg.exe` that starts its daemon,
+  finds `opentg-window.exe` beside it, and `install.ps1` from a local copy of a release (installing over itself,
+  refusing a bad checksum). Credential Manager keeps up to about 1200 characters: a session is about 550.
+- Next: the macOS check above; then a release, watching the `window` jobs.
 
 ## Plan
 
@@ -73,9 +87,8 @@ has checked yet.
    contract and its one-window-at-a-time queue; the tests inject a fake.
 4. Release: build `opentg-window` for each target and ship it next to `opentg` (the release workflow, `install.sh`,
    the formula). Then the README.
-5. Windows needs more than the window: the daemon's transport (Bun's HTTP server has no named pipes, so loopback
-   TCP with a token file), the state directory under `%APPDATA%`, `start` for `open`/`xdg-open`, hidden input
-   without `stty`, the agents' paths, a PowerShell installer.
+5. Windows needs more than the window: the state directory under `%APPDATA%`, something for `open`/`xdg-open`,
+   hidden input without `stty`, the agents' paths, a PowerShell installer. (Done; the transport turned out fine.)
 
 ## What the window must do, and how the current one does it
 
@@ -138,9 +151,10 @@ is at `github.com/longbridge/nsh`; `examples/tasks-rs` and `examples/gallery-rs/
 - Times not today's show as they arrive (`2026-12-02 14:02`); the page wrote them in the user's locale.
 - Whether a `Panel` with `activate` and `focusable` off still takes clicks on the first press on macOS (the JXA
   window needed `acceptsFirstMouse` and a non-activating panel for that).
-- `size_to_content` on a frameless transparent window on macOS and Windows (it works on GTK).
-- Windows: nothing has run there. Linux needs GTK 4.14 or later; on Wayland the compositor places windows, so the
-  corner may not land in the corner.
+- `size_to_content` on a frameless transparent window on macOS (it works on GTK and Windows).
+- Windows: nobody has typed a hidden answer in a real console (PowerShell masks it there; from WSL it could not be
+  driven), nor pressed the window's keys or its hold button.
+- Linux needs GTK 4.14 or later; on Wayland the compositor places windows, so the corner may not land in the corner.
 
 ## Resuming on another machine
 
