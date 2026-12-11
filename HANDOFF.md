@@ -30,17 +30,28 @@ has checked yet.
 
 - `main` is released as `v0.2.0` (binaries, `install.sh`, Homebrew formula). Nothing on `main` is half done.
 - This branch adds `window/`, the Rust app (`cargo build --manifest-path window/Cargo.toml`, 47 s the first time
-  on an M-series Mac). Try it with a request on stdin: `window/target/debug/opentg-window < request.json`. A development host
-  (`nsh run window`, then `nsh test --attach` for a screenshot) has no stdin to give: name the file in
-  `OPENTG_WINDOW_REQUEST` instead.
-- Written: reading the request, the answer on stdout, the `slip` layout without icons (title, text, files, notes,
-  the dithered wash and countdown bar, Deny and Approve, Escape and Cmd+Enter, the countdown that denies).
-- Seen on macOS, by its bounds only (no screenshot was possible): the window opens frameless at 480 × 246, as tall
-  as its content, above the other windows, and prints `deny` when the countdown ends. It did not come up focused.
-- Nobody has looked at it yet: check how it is drawn first (NSH tests can run headless, see `nsh test` and
-  `nsh_testing`), then why it does not take the focus (`activate`, the `Accessory` policy in `src/main.rs`).
-- Not written: icons, the `chat` and `corner` layouts, today-only times, the 400 ms before a key may approve, the
-  daemon side.
+  on an M-series Mac or on Linux). Try it with a request on stdin:
+  `window/target/debug/opentg-window < window/requests/chat.json`; `window/requests/` has one request per layout.
+- To see it drawn, light and dark, run in `window/`:
+  `OPENTG_WINDOW_REQUEST=requests/chat.json nsh test look.test.ts --target linux` (or `macos`, `windows`), which
+  saves `.nsh/look-light.png` and `.nsh/look-dark.png`. A development host has no stdin to give: it reads the file
+  `OPENTG_WINDOW_REQUEST` names. `nsh` 0.9.0 builds its hosts only for a crate with a `#[native_module]`, hence
+  the one in `src/lib.rs`. `bunfig.toml` keeps `bun test` to `test/`, since `look.test.ts` is nsh's.
+- Written, the whole window: the three layouts with their icons, avatars and dithers; times shown without the date
+  when they are today's; Escape, Cmd+Enter (Ctrl+Enter off macOS) and nothing approving in the first 400 ms; the
+  chat layout marking the write approved for 180 ms before it goes; the corner's hold button (650 ms to fill, 180 ms
+  to empty, approving only on a release when full); the corner at the top right of the primary display, 16 px in;
+  the height following the content up to 640, the chat scrolled to its newest message.
+- Written, the daemon side (plan step 3): `ask(request, window, expired)` takes a `Window`, `native(path)` or
+  `page(open)`; by default the native one when `opentg-window` is next to the executable or on PATH, the page
+  otherwise. `test/approval.test.ts` runs the native path with fake executables.
+- Seen on Linux (WSL2, GTK 4.22): all three layouts drawn as in `docs/`, light and dark; a long chat capped at 640
+  and scrolled to its end; the countdown printing `deny`; a 500 ms hold not approving and a full one approving; a
+  Cmd+Enter in the first 400 ms ignored and one after it approving; the daemon spawning the real binary and killing
+  it when its time is up.
+- Seen on macOS, before this round and by its bounds only: the window opened frameless and on top, but not focused.
+  Check that first (`activate`, the `Accessory` policy in `src/main.rs`).
+- Next: the macOS check above, then plan step 4.
 
 ## Plan
 
@@ -104,14 +115,25 @@ is at `github.com/longbridge/nsh`; `examples/tasks-rs` and `examples/gallery-rs/
 - Colours: `rgb(0xRRGGBB)`, `AdaptiveColor::rgb(light, dark)`, `dark()` for the current appearance.
 - Canvas: `canvas(move || Painter::new().fill_color(..).begin_path().rect(bounds(point(px(x), px(y)),
   size(px(w), px(h)))).fill())`, with `.on_layout(|frame: &Bounds<Points>| ..)` to learn its size. The painter
-  records, the platform draws: one path of many small rects is how a dither is drawn.
+  records, the platform draws: one path of many small rects is how a dither is drawn. Icons are `svg_path(d)`
+  stroked with `stroke_path`.
+- A press held past `long_press_delay` still ends in `on_press` unless the view has `on_long_press`; the release
+  sends `on_press_up` first, then `on_press` when it is inside.
+- `spawn(async { loop { next_frame().await; .. } })` runs once per frame; `nsh_core::time::now()` is the engine's
+  clock, the one `nsh test` moves. `flex_shrink`/`flex_grow` take a factor; a scroll view sizes to its content
+  unless given `flex_1` (basis 0); `element_ref()` on a `scroll()` gives `scroll_to_end(false)`.
 
-## Not verified
+## Not verified, or not like the page yet
 
+- macOS since the layouts were written, and the focus there (see State).
+- Placement: slip and chat open centred; the page put them in the upper third of the screen, which needs the height
+  first (`current_window().set_bounds` once laid out).
+- Times not today's show as they arrive (`2026-12-02 14:02`); the page wrote them in the user's locale.
 - Whether a `Panel` with `activate` and `focusable` off still takes clicks on the first press on macOS (the JXA
   window needed `acceptsFirstMouse` and a non-activating panel for that).
-- `size_to_content` on a frameless transparent window, on any platform.
-- Anything on Linux or Windows: no NSH app of this repo has run there. Linux needs GTK 4.14 or later.
+- `size_to_content` on a frameless transparent window on macOS and Windows (it works on GTK).
+- Windows: nothing has run there. Linux needs GTK 4.14 or later; on Wayland the compositor places windows, so the
+  corner may not land in the corner.
 
 ## Resuming on another machine
 
