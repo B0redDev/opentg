@@ -89,8 +89,10 @@ The window comes in three layouts, `opentg setup --window slip|chat|corner`:
 
 <img src="docs/corner.webp" alt="The corner card over an editor, its hold-to-send button half filled" width="820">
 
-Closing the window is a no, and so are two minutes without an answer. On macOS the window is a native one without a
-frame; on Linux it is a Chromium app window when a Chromium browser is installed, a tab of your browser otherwise.
+Closing the window is a no, and so are two minutes without an answer. The window is `opentg-window`, a native program
+installed next to `opentg`; on Linux it needs GTK 4.14 or later (Ubuntu 24.04, Fedora 40 and newer). Where it cannot
+open, opentg shows the same window as a page: on macOS in a window without a frame, on Linux in a Chromium app window
+when a Chromium browser is installed, in a tab of your browser otherwise.
 
 Whatever the policy:
 

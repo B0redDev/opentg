@@ -44,14 +44,21 @@ has checked yet.
   the height following the content up to 640, the chat scrolled to its newest message.
 - Written, the daemon side (plan step 3): `ask(request, window, expired)` takes a `Window`, `native(path)` or
   `page(open)`; by default the native one when `opentg-window` is next to the executable or on PATH, the page
-  otherwise. `test/approval.test.ts` runs the native path with fake executables.
+  otherwise. A window that ends without a line (no GTK 4.14, no display, a crash) hands the question to the page;
+  one closed because its time is up does not. `test/approval.test.ts` runs these with fake executables.
+- Written, the release (plan step 4): `release.yml` builds `opentg-window` on native runners (`macos-latest` for
+  both darwin targets, `ubuntu-24.04` and `ubuntu-24.04-arm` with `libgtk-4-dev`) and packs it into each tarball
+  next to `opentg`; `install.sh` and the formula install both; `ci.yml` runs clippy on the window; the README says
+  where the window comes from. The release profile strips and uses LTO: 12.5 MB on linux-x64, against 21.7.
+  Checked locally: the packing and `install.sh` (from a `file://` copy of a release), the lookup beside a compiled
+  binary, and the page taking over with no display. Not yet run on GitHub: the first tag will be the test.
 - Seen on Linux (WSL2, GTK 4.22): all three layouts drawn as in `docs/`, light and dark; a long chat capped at 640
   and scrolled to its end; the countdown printing `deny`; a 500 ms hold not approving and a full one approving; a
   Cmd+Enter in the first 400 ms ignored and one after it approving; the daemon spawning the real binary and killing
   it when its time is up.
 - Seen on macOS, before this round and by its bounds only: the window opened frameless and on top, but not focused.
   Check that first (`activate`, the `Accessory` policy in `src/main.rs`).
-- Next: the macOS check above, then plan step 4.
+- Next: the macOS check above; then a release, watching the `window` jobs; then plan step 5.
 
 ## Plan
 

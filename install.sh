@@ -38,6 +38,11 @@ mkdir -p "$dir"
 tar -xzf "$tmp/$asset" -C "$tmp"
 mv "$tmp/opentg" "$dir/opentg"
 chmod +x "$dir/opentg"
+# The approval window; older releases have none.
+if [ -f "$tmp/opentg-window" ]; then
+  mv "$tmp/opentg-window" "$dir/opentg-window"
+  chmod +x "$dir/opentg-window"
+fi
 
 echo "opentg $("$dir/opentg" --version) installed in $dir."
 case ":$PATH:" in

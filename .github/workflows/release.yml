@@ -8,7 +8,30 @@ permissions:
   contents: write
 
 jobs:
+  window:
+    # Native code on native runners: GTK does not cross-compile, and macOS builds both of its own.
+    strategy:
+      matrix:
+        include:
+          - { target: darwin-arm64, runner: macos-latest, rust: aarch64-apple-darwin }
+          - { target: darwin-x64, runner: macos-latest, rust: x86_64-apple-darwin }
+          - { target: linux-x64, runner: ubuntu-24.04, rust: x86_64-unknown-linux-gnu }
+          - { target: linux-arm64, runner: ubuntu-24.04-arm, rust: aarch64-unknown-linux-gnu }
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v5
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libgtk-4-dev
+      - run: rustup target add ${{ matrix.rust }}
+      - run: cargo build --locked --release --manifest-path window/Cargo.toml --target ${{ matrix.rust }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: opentg-window-${{ matrix.target }}
+          path: window/target/${{ matrix.rust }}/release/opentg-window
+          if-no-files-found: error
+
   release:
+    needs: window
     # macOS, so that the darwin binaries come out signed; the Linux ones cross-compile from here.
     runs-on: macos-latest
     steps:
@@ -19,6 +42,10 @@ jobs:
       - run: bun install --frozen-lockfile
       - run: bun run check
       - run: bun test
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: opentg-window-*
+          path: window-builds
       - name: Build
         run: |
           version="${GITHUB_REF_NAME#v}"
@@ -27,7 +54,8 @@ jobs:
           for target in darwin-arm64 darwin-x64 linux-x64 linux-arm64; do
             mkdir -p "build/$target"
             bun build --compile --minify --target "bun-$target" --define "OPENTG_BUILD=\"$version\"" src/cli.ts --outfile "build/$target/opentg"
-            tar -czf "dist/opentg-$target.tar.gz" -C "build/$target" opentg
+            install -m 755 "window-builds/opentg-window-$target/opentg-window" "build/$target/opentg-window"
+            tar -czf "dist/opentg-$target.tar.gz" -C "build/$target" opentg opentg-window
           done
           (cd dist && shasum -a 256 *.tar.gz > checksums.txt)
           ./build/darwin-arm64/opentg --version
@@ -73,7 +101,7 @@ jobs:
             end
 
             def install
-              bin.install "opentg"
+              bin.install "opentg", "opentg-window"
             end
 
             def caveats
