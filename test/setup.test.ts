@@ -17,8 +17,12 @@ test('the file store gives back what it saved, in a file only the user can read'
   expect(await store.read()).toEqual({ apiId: undefined, apiHash: undefined, session: undefined })
   await store.save({ apiId: 7, apiHash: 'abc', session: 'secret' })
   expect(await store.read()).toEqual({ apiId: 7, apiHash: 'abc', session: 'secret' })
-  // Windows has no mode bits: the folder of the user's profile keeps others out.
-  if (!WINDOWS) expect(statSync(join(HOME, 'secrets.json')).mode & 0o777).toBe(0o600)
+  if (WINDOWS) {
+    // No mode bits there: the access list has one entry, the user's, where the profile's folders have three.
+    const list = Bun.spawnSync(['icacls', join(HOME, 'secrets.json')]).stdout.toString()
+    expect(list.match(/:\(/g)).toHaveLength(1)
+    expect(list).toContain(`${process.env.USERNAME}:(`)
+  } else expect(statSync(join(HOME, 'secrets.json')).mode & 0o777).toBe(0o600)
   await store.save({ apiId: 7, apiHash: 'abc', session: '' })
   expect(await store.read()).toEqual({ apiId: 7, apiHash: 'abc', session: undefined })
 })

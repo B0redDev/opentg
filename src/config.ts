@@ -1,6 +1,6 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { z } from 'zod'
-import { CONFIG, HOME } from './paths.ts'
+import { CONFIG, makeHome } from './paths.ts'
 
 const StoreConfig = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('keychain') }),
@@ -33,6 +33,6 @@ export function loadConfig(): Config {
 }
 
 export function saveConfig(config: Config): void {
-  mkdirSync(HOME, { recursive: true, mode: 0o700 })
+  makeHome()
   writeFileSync(CONFIG, `${JSON.stringify(config, null, 2)}\n`)
 }

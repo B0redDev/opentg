@@ -89,9 +89,12 @@ has checked yet.
 - Security scan of `main..nsh-window` (omp `security_scan`, static only): three low findings. Fixed: a release
   window no longer reads `OPENTG_WINDOW_REQUEST` (it showed that file instead of the daemon's request); in
   `release.yml` only the `release` job has `contents: write`, and the `window` job's checkout keeps no token (not run
-  since: the next tag is its test). Open: on Windows the state directory, socket and `secrets.json` rely on POSIX
-  modes, which do nothing there; fine in `%APPDATA%`, not with `OPENTG_HOME` outside the profile on a shared machine.
-  The scan could not tell whether a compiled `opentg` loads a `.env` from the working directory.
+  since: the next tag is its test); on Windows, where modes do nothing, `makeHome()` (`src/paths.ts`) gives the state
+  directory an access list of the user alone with `icacls`, which its files inherit (the socket, `secrets.json`),
+  and refuses to store anything when that fails. Seen on Windows 11: a folder under `C:\Users\Public`, open to every
+  interactive user before, lists only the user after, `secrets.json` too; `bun test` passes there with the daemon's
+  socket in such a folder. Not covered: a folder another user made first and owns. The scan could not tell whether a
+  compiled `opentg` loads a `.env` from the working directory.
 - Written, Windows (plan step 5): the state directory in `%APPDATA%\opentg`; `explorer` opens addresses; a
   hidden answer read by PowerShell's `Read-Host -AsSecureString`; the daemon started with `windowsHide`; a compiled
   binary recognised by its `B:/~BUN/` path; `windows-x64` in the release (`opentg.exe` and `opentg-window.exe` in a

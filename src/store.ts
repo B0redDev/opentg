@@ -1,8 +1,8 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { z } from 'zod'
 import type { StoreConfig } from './config.ts'
-import { HOME } from './paths.ts'
+import { HOME, makeHome } from './paths.ts'
 
 /** What a Telegram login needs; the session alone is enough to act as the user. */
 export interface Secrets {
@@ -40,7 +40,7 @@ function file(): Store {
     where: `the file ${path}`,
     read: async () => parse(existsSync(path) ? readFileSync(path, 'utf8') : null),
     save: async secrets => {
-      mkdirSync(HOME, { recursive: true, mode: 0o700 })
+      makeHome()
       writeFileSync(path, JSON.stringify(secrets), { mode: 0o600 })
     },
   }
