@@ -18,10 +18,16 @@ test('the file store gives back what it saved, in a file only the user can read'
   await store.save({ apiId: 7, apiHash: 'abc', session: 'secret' })
   expect(await store.read()).toEqual({ apiId: 7, apiHash: 'abc', session: 'secret' })
   if (WINDOWS) {
-    // No mode bits there: the access list has one entry, the user's, where the profile's folders have three.
-    const list = Bun.spawnSync(['icacls', join(HOME, 'secrets.json')]).stdout.toString()
-    expect(list.match(/:\(/g)).toHaveLength(1)
-    expect(list).toContain(`${process.env.USERNAME}:(`)
+    // No mode bits there: the access lists have one entry, the user's, where the profile's folders have three.
+    const entries = (path: string) => {
+      const lines = Bun.spawnSync(['icacls', path]).stdout.toString().replace(path, '').split('\n')
+      return lines.filter(line => line.includes(':(')).map(line => line.trim().replace(/^.*\\/, ''))
+    }
+    const user = process.env.USERNAME
+    expect({ folder: entries(HOME), file: entries(join(HOME, 'secrets.json')) }).toEqual({
+      folder: [`${user}:(OI)(CI)(F)`],
+      file: [`${user}:(I)(F)`],
+    })
   } else expect(statSync(join(HOME, 'secrets.json')).mode & 0o777).toBe(0o600)
   await store.save({ apiId: 7, apiHash: 'abc', session: '' })
   expect(await store.read()).toEqual({ apiId: 7, apiHash: 'abc', session: undefined })
