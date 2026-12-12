@@ -35,7 +35,8 @@ const front = () =>
 
 // Opens LAYOUT with Calculator in front, presses KEYS ([ms after the window shows, key code, command]),
 // and returns what the window printed, when, and which app had the keyboard after.
-function run(layout, keys, wait) {
+// Not `run`: osascript calls a function of that name once the script ends.
+function trial(layout, keys, wait) {
   shell.doShellScript('open -a Calculator')
   delay(2)
   // Started by a shell, as the daemon starts it: macOS let only the first window an NSTask of this
@@ -79,15 +80,15 @@ function check(name, ok, detail) {
 }
 
 let passed = check('Accessibility granted (to post keys)', $.AXIsProcessTrusted(), {})
-const slip = run('slip', [[1000, ESCAPE, false]], 3000)
+const slip = trial('slip', [[1000, ESCAPE, false]], 3000)
 passed &= check('slip: takes the keyboard from Calculator', slip.fronts[0] !== 'Calculator', slip)
 passed &= check('slip: Escape denies', slip.answer === 'deny', slip)
 passed &= check('slip: the keyboard goes back to Calculator', slip.after === 'Calculator', slip)
 // A Cmd+Enter 100 ms after the window shows is ignored; the one at 1000 ms approves (180 ms later).
-const chat = run('chat', [[100, RETURN, true], [1000, RETURN, true]], 3000)
+const chat = trial('chat', [[100, RETURN, true], [1000, RETURN, true]], 3000)
 passed &= check('chat: takes the keyboard from Calculator', chat.fronts[1] !== 'Calculator', chat)
 passed &= check('chat: Cmd+Enter in the first 400 ms ignored, a later one approves', chat.answer === 'approve' && chat.answered >= chat.pressed[1], chat)
-const corner = run('corner', [[1000, ESCAPE, false]], 3000)
+const corner = trial('corner', [[1000, ESCAPE, false]], 3000)
 passed &= check('corner: leaves the keyboard to Calculator', corner.answer === null && corner.fronts[0] === 'Calculator', corner)
 console.log(checks.join('\n'))
 if (!passed) throw new Error('a check failed')

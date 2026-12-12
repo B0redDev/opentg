@@ -70,6 +70,12 @@ has checked yet.
   nsh does with `activateIgnoringOtherApps`, as the JXA window did. Built in the VM and seen: Escape and `⌘↵`
   reach the window with Calculator in front and over SSH, the keyboard returns to Calculator after, and the corner
   still never takes it. Not in a release yet.
+- Checked on arm64 by CI: the `window-macos` job (`macos-latest`) builds the window and runs
+  `window/macos-probe.js`, which opens each layout with Calculator in front, posts keys and screenshots it (the
+  `macos-window-shots` artifact). It passes: slip and chat take the keyboard, Escape denies, a `⌘↵` 200 ms after
+  the window shows is ignored and one at 1 s approves, the keyboard returns to Calculator, the corner leaves it there.
+  Against `v0.3.0-rc.1` it failed where it should (slip and chat left the keyboard to Calculator). The probe starts
+  the window through a shell: an NSTask of the script itself got the keyboard only for its first window.
 - Written, Windows (plan step 5): the state directory in `%APPDATA%\opentg`; `explorer` opens addresses; a
   hidden answer read by PowerShell's `Read-Host -AsSecureString`; the daemon started with `windowsHide`; a compiled
   binary recognised by its `B:/~BUN/` path; `windows-x64` in the release (`opentg.exe` and `opentg-window.exe` in a
@@ -84,7 +90,7 @@ has checked yet.
   on top, the corner at the top right, `deny` when its time is up; a compiled `opentg.exe` that starts its daemon,
   finds `opentg-window.exe` beside it, and `install.ps1` from a local copy of a release (installing over itself,
   refusing a bad checksum). Credential Manager keeps up to about 1200 characters: a session is about 550.
-- Next: an arm64 Mac, if one is at hand (the VM is Intel); then the merge and a real release.
+- Next: the merge and a real release.
 
 ## Plan
 
@@ -157,7 +163,6 @@ is at `github.com/longbridge/nsh`; `examples/tasks-rs` and `examples/gallery-rs/
 
 ## Not verified, or not like the page yet
 
-- macOS on arm64 (the check above ran on Intel), and the 400 ms guard there: it ran on Linux only.
 - Placement: slip and chat open centred; the page put them in the upper third of the screen, which needs the height
   first (`current_window().set_bounds` once laid out).
 - Times not today's show as they arrive (`2026-12-02 14:02`); the page wrote them in the user's locale.
