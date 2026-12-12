@@ -1,0 +1,15 @@
+{
+  "layout": "chat",
+  "title": "Send to Sports Desk?",
+  "action": "Schedule",
+  "danger": false,
+  "chat": { "name": "Sports Desk", "detail": "group" },
+  "before": [
+    { "out": false, "from": "Mario Rossi", "text": "Does anyone have the November report?", "at": "2026-12-02 09:12" }
+  ],
+  "subject": [],
+  "text": "Here is the November report.",
+  "files": ["report-november.pdf, 2.4 MB", "charts-november.png, 380 KB"],
+  "notes": [{ "icon": "clock", "text": "Goes out tomorrow at 09:00" }],
+  "seconds": 120
+}

@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process'
-import { mkdirSync, openSync } from 'node:fs'
-import { build, HOME, LOG, SELF, SOCKET } from './paths.ts'
+import { openSync } from 'node:fs'
+import { build, LOG, makeHome, SELF, SOCKET } from './paths.ts'
 
 async function post(tool: string, args: unknown): Promise<string> {
   const response = await fetch('http://tg/', {
@@ -27,10 +27,12 @@ export async function up(): Promise<boolean> {
 }
 
 async function start(): Promise<void> {
-  mkdirSync(HOME, { recursive: true, mode: 0o700 })
+  makeHome()
   const log = openSync(LOG, 'a', 0o600)
   const daemon = spawn(SELF[0] ?? process.execPath, [...SELF.slice(1), 'daemon'], {
     detached: true,
+    // On Windows a detached process gets a console window of its own.
+    windowsHide: true,
     stdio: ['ignore', log, log],
   })
   daemon.unref()

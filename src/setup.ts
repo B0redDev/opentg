@@ -4,7 +4,7 @@ import { renderUnicodeCompact } from 'uqr'
 import { z } from 'zod'
 import { agents } from './agents.ts'
 import { type Config, loadConfig, type StoreConfig, saveConfig, type WritePolicy } from './config.ts'
-import { CONFIG, HOME } from './paths.ts'
+import { CONFIG, HOME, OPEN, WINDOWS } from './paths.ts'
 import { call } from './rpc.ts'
 import { openStore, type Secrets, type Store } from './store.ts'
 import { client } from './telegram.ts'
@@ -22,6 +22,13 @@ function ask(question: string, hidden = false): string {
     const answer = Bun.spawnSync(['osascript', ...script, question]).stdout.toString().trim()
     if (!answer) throw new Error(`No answer to "${question}"`)
     return answer
+  }
+  if (hidden && WINDOWS) {
+    // No stty on Windows: PowerShell reads it without echoing it.
+    process.stdout.write(`${question} `)
+    const read = "(New-Object PSCredential 'opentg', (Read-Host -AsSecureString)).GetNetworkCredential().Password"
+    const typed = Bun.spawnSync(['powershell', '-NoProfile', '-Command', read], { stdin: 'inherit', stderr: 'inherit' })
+    return typed.stdout.toString().trim()
   }
   if (hidden) Bun.spawnSync(['stty', '-echo'], { stdin: 'inherit' })
   try {
@@ -88,7 +95,7 @@ async function credentials(store: Store): Promise<Pick<Secrets, 'apiId' | 'apiHa
   console.log(
     `\nTelegram wants every client to bring its own app. Opening ${page}:\ncreate one (any title, platform Desktop) and copy its api_id and api_hash here.`,
   )
-  Bun.spawn([process.platform === 'darwin' ? 'open' : 'xdg-open', page], { stdout: 'ignore', stderr: 'ignore' })
+  Bun.spawn([...OPEN, page], { stdout: 'ignore', stderr: 'ignore' })
   const apiId = Number(ask('api_id:'))
   const apiHash = ask('api_hash:', true)
   if (!Number.isInteger(apiId) || !/^[0-9a-f]{32}$/.test(apiHash))

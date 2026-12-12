@@ -1,11 +1,11 @@
-import { chmodSync, mkdirSync, rmSync } from 'node:fs'
-import { build, HOME, SOCKET } from './paths.ts'
+import { chmodSync, rmSync } from 'node:fs'
+import { build, makeHome, SOCKET } from './paths.ts'
 import { up } from './rpc.ts'
 
 type Run = (args: unknown) => Promise<string>
 
 export async function serve(ready: Promise<Record<string, Run>>): Promise<void> {
-  mkdirSync(HOME, { recursive: true, mode: 0o700 })
+  makeHome()
   if (await up()) {
     console.error('The opentg daemon is already running.')
     return

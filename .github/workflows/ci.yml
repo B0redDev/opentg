@@ -7,7 +7,10 @@ on:
 
 jobs:
   check:
-    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v5
       - uses: oven-sh/setup-bun@v2
@@ -16,3 +19,30 @@ jobs:
       - run: bun install --frozen-lockfile
       - run: bun run check
       - run: bun test
+
+  window:
+    strategy:
+      matrix:
+        os: [ubuntu-24.04, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libgtk-4-dev
+      - run: cargo clippy --locked --manifest-path window/Cargo.toml -- -D warnings
+
+  # The window on a real Mac (arm64): slip and chat take the keyboard from the app in front, corner never does.
+  window-macos:
+    runs-on: macos-latest
+    defaults:
+      run:
+        working-directory: window
+    steps:
+      - uses: actions/checkout@v5
+      - run: cargo build --locked
+      - run: mkdir -p shots && osascript -l JavaScript macos-probe.js "$PWD/target/debug/opentg-window" "$PWD/shots"
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-window-shots
+          path: window/shots

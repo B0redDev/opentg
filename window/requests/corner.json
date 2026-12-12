@@ -1,0 +1,13 @@
+{
+  "layout": "corner",
+  "title": "Send to Mario Rossi?",
+  "action": "Send",
+  "danger": false,
+  "chat": { "name": "Mario Rossi", "detail": "@mariorossi · private chat" },
+  "before": [],
+  "subject": [],
+  "text": "Hi Mario, confirming Thursday at 3 pm. I'll bring the draft contract so we can go through it together.",
+  "files": [],
+  "notes": [{ "icon": "mute", "text": "silent" }],
+  "seconds": 120
+}
