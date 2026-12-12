@@ -35,8 +35,9 @@ has checked yet.
 - To see it drawn, light and dark, run in `window/`:
   `OPENTG_WINDOW_REQUEST=requests/chat.json nsh test look.test.ts --target linux` (or `macos`, `windows`), which
   saves `.nsh/look-light.png` and `.nsh/look-dark.png`. A development host has no stdin to give: it reads the file
-  `OPENTG_WINDOW_REQUEST` names. `nsh` 0.9.0 builds its hosts only for a crate with a `#[native_module]`, hence
-  the one in `src/lib.rs`. `bunfig.toml` keeps `bun test` to `test/`, since `look.test.ts` is nsh's.
+  `OPENTG_WINDOW_REQUEST` names (debug builds only). `nsh` 0.9.0 builds its hosts only for a crate with a
+  `#[native_module]`, hence the one in `src/lib.rs`. `bunfig.toml` keeps `bun test` to `test/`, since
+  `look.test.ts` is nsh's.
 - Written, the whole window: the three layouts with their icons, avatars and dithers; times shown without the date
   when they are today's; Escape, Cmd+Enter (Ctrl+Enter off macOS) and nothing approving in the first 400 ms; the
   chat layout marking the write approved for 180 ms before it goes; the corner's hold button (650 ms to fill, 180 ms
@@ -85,6 +86,12 @@ has checked yet.
   every 80 ms) the keys 25 to 360 ms after it took the keyboard were ignored and the one at 425 ms approved; on
   Linux (`nsh test --target linux`) a key 310 ms and a press 362 ms after it showed were ignored, a later one
   approved. The old rule would have approved every one of those. Not run on Windows.
+- Security scan of `main..nsh-window` (omp `security_scan`, static only): three low findings. Fixed: a release
+  window no longer reads `OPENTG_WINDOW_REQUEST` (it showed that file instead of the daemon's request); in
+  `release.yml` only the `release` job has `contents: write`, and the `window` job's checkout keeps no token (not run
+  since: the next tag is its test). Open: on Windows the state directory, socket and `secrets.json` rely on POSIX
+  modes, which do nothing there; fine in `%APPDATA%`, not with `OPENTG_HOME` outside the profile on a shared machine.
+  The scan could not tell whether a compiled `opentg` loads a `.env` from the working directory.
 - Written, Windows (plan step 5): the state directory in `%APPDATA%\opentg`; `explorer` opens addresses; a
   hidden answer read by PowerShell's `Read-Host -AsSecureString`; the daemon started with `windowsHide`; a compiled
   binary recognised by its `B:/~BUN/` path; `windows-x64` in the release (`opentg.exe` and `opentg-window.exe` in a

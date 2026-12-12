@@ -71,9 +71,11 @@ pub struct Request {
     pub seconds: u32,
 }
 
-/// The request: the file `OPENTG_WINDOW_REQUEST` names (a development host has no stdin to give), else stdin.
+/// The request, on stdin. A debug build reads the file `OPENTG_WINDOW_REQUEST` names instead (a development host
+/// has no stdin to give). A release build never does: whoever set it would choose what the user approves.
 static REQUEST: LazyLock<Request> = LazyLock::new(|| {
-    let json = match std::env::var_os("OPENTG_WINDOW_REQUEST") {
+    let file = std::env::var_os("OPENTG_WINDOW_REQUEST").filter(|_| cfg!(debug_assertions));
+    let json = match file {
         Some(path) => std::fs::read_to_string(path),
         None => {
             let mut input = String::new();
