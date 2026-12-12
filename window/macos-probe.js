@@ -34,7 +34,8 @@ const front = () =>
   )
 
 // Opens LAYOUT with Calculator in front, presses KEYS ([ms after the window shows, key code, command]),
-// and returns what the window printed, when, and which app had the keyboard after.
+// and returns what the window printed (`early`: before the last key), when, and which app had the
+// keyboard at the last key and after.
 // Not `run`: osascript calls a function of that name once the script ends.
 function trial(layout, keys, wait) {
   shell.doShellScript('open -a Calculator')
@@ -47,11 +48,12 @@ function trial(layout, keys, wait) {
   const started = Date.now()
   while (!onScreen(pid) && Date.now() - started < 10000) delay(0.01)
   const shown = Date.now()
-  // Which app has the keyboard as each key goes, and when it went.
-  const fronts = []
   const pressed = []
+  let early = null
+  let atKey = null
   keys.forEach(([ms, code, command], i) => {
-    if (i === keys.length - 1) {
+    const last = i === keys.length - 1
+    if (last) {
       // The window as it shows, before the last key answers it.
       try {
         shell.doShellScript(`screencapture -x ${shots}/${layout}.png`)
@@ -61,7 +63,10 @@ function trial(layout, keys, wait) {
     }
     const left = ms - (Date.now() - shown)
     if (left > 0) delay(left / 1000)
-    fronts.push(front())
+    if (last) {
+      early = answer() || null
+      atKey = front()
+    }
     pressed.push(Date.now() - shown)
     key(code, command)
   })
@@ -70,7 +75,7 @@ function trial(layout, keys, wait) {
   const answered = text ? Date.now() - shown : null
   shell.doShellScript(`kill ${pid} 2>/dev/null; true`)
   delay(0.5)
-  return { layout, answer: text || null, answered, pressed, shownAfter: shown - started, fronts, after: front() }
+  return { layout, answer: text || null, early, answered, pressed, shownAfter: shown - started, atKey, after: front() }
 }
 
 const checks = []
@@ -81,15 +86,16 @@ function check(name, ok, detail) {
 
 let passed = check('Accessibility granted (to post keys)', $.AXIsProcessTrusted(), {})
 const slip = trial('slip', [[1000, ESCAPE, false]], 3000)
-passed &= check('slip: takes the keyboard from Calculator', slip.fronts[0] !== 'Calculator', slip)
+passed &= check('slip: takes the keyboard from Calculator', slip.atKey !== 'Calculator', slip)
 passed &= check('slip: Escape denies', slip.answer === 'deny', slip)
 passed &= check('slip: the keyboard goes back to Calculator', slip.after === 'Calculator', slip)
-// Not the 400 ms guard: it counts from when the content is built, not from when the window shows, so
-// a key soon after a slow window appears can approve. No fixed delay here tests it on a busy runner.
-const chat = trial('chat', [[1000, RETURN, true]], 3000)
-passed &= check('chat: takes the keyboard from Calculator', chat.fronts[0] !== 'Calculator', chat)
-passed &= check('chat: Cmd+Enter approves', chat.answer === 'approve', chat)
+// A Cmd+Enter as the window shows and one 150 ms later, meant for Calculator, approve nothing, however
+// slow the window was to show; the one after a second approves.
+const chat = trial('chat', [[0, RETURN, true], [150, RETURN, true], [1200, RETURN, true]], 3500)
+passed &= check('chat: Cmd+Enter in its first moment approves nothing', chat.early === null, chat)
+passed &= check('chat: takes the keyboard from Calculator', chat.atKey !== 'Calculator', chat)
+passed &= check('chat: a later Cmd+Enter approves', chat.answer === 'approve', chat)
 const corner = trial('corner', [[1000, ESCAPE, false]], 3000)
-passed &= check('corner: leaves the keyboard to Calculator', corner.answer === null && corner.fronts[0] === 'Calculator', corner)
+passed &= check('corner: leaves the keyboard to Calculator', corner.answer === null && corner.atKey === 'Calculator', corner)
 console.log(checks.join('\n'))
 if (!passed) throw new Error('a check failed')

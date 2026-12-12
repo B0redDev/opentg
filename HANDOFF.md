@@ -73,13 +73,18 @@ has checked yet.
 - Checked on arm64 by CI: the `window-macos` job (`macos-latest`) builds the window and runs
   `window/macos-probe.js`, which opens each layout with Calculator in front, posts keys and screenshots it (the
   `macos-window-shots` artifact). It passes: slip and chat take the keyboard, Escape denies, `⌘↵` approves, the
-  keyboard returns to Calculator, the corner leaves it there. The 400 ms guard is not in it (see below).
+  keyboard returns to Calculator, the corner leaves it there, and a `⌘↵` as chat shows and one 150 ms later approve
+  nothing (which cannot tell the guard from a key that still went to Calculator).
   Against `v0.3.0-rc.1` it failed where it should (slip and chat left the keyboard to Calculator). The probe starts
   the window through a shell: an NSTask of the script itself got the keyboard only for its first window.
-- Open, the 400 ms guard: `Asking.opened` is set when the content is built (`src/lib.rs`), not when the window is
-  on screen. On one CI run the window showed 1.5 s after it started, and a `⌘↵` 325 ms after it showed approved
-  (Calculator had the keyboard back before the second key, at 1.2 s). On a fast start (220 ms) the same early key
-  was ignored. The guard should count from when the window shows or takes the keyboard.
+- Fixed, the 400 ms guard: it counted from when the content was built, so a window slow to show had none left (on
+  one CI run a `⌘↵` 325 ms after the window showed approved; on Linux the keyboard arrived 454 ms after the build).
+  A press now waits 400 ms from the first time the window is on the screen, a key 400 ms from the first time it has
+  the keyboard (`Asking.shown`, `Asking.keyed`, set from `current_window().state()`; the build time until it
+  reports). Seen with a build that slept 1.5 s before showing and logged each try: on macOS (the VM, real keys
+  every 80 ms) the keys 25 to 360 ms after it took the keyboard were ignored and the one at 425 ms approved; on
+  Linux (`nsh test --target linux`) a key 310 ms and a press 362 ms after it showed were ignored, a later one
+  approved. The old rule would have approved every one of those. Not run on Windows.
 - Written, Windows (plan step 5): the state directory in `%APPDATA%\opentg`; `explorer` opens addresses; a
   hidden answer read by PowerShell's `Read-Host -AsSecureString`; the daemon started with `windowsHide`; a compiled
   binary recognised by its `B:/~BUN/` path; `windows-x64` in the release (`opentg.exe` and `opentg-window.exe` in a

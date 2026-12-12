@@ -124,14 +124,21 @@ fn go() -> AdaptiveColor {
 struct Asking {
     left: Signal<u32>,
     verdict: Signal<Option<bool>>,
-    opened: Instant,
+    /// When the window came on the screen, and when it took the keyboard: when it was built, until it has.
+    shown: Signal<Instant>,
+    keyed: Signal<Instant>,
+}
+
+/// Whether the first moment after `since` is over.
+fn settled(since: Signal<Instant>) -> bool {
+    clock_now().saturating_duration_since(since.get_untracked()) >= Duration::from_millis(400)
 }
 
 impl Asking {
     fn decide(self, approve: bool) {
-        // A window that takes the keyboard also takes the keys meant for another one: nothing approves for the first moment.
-        let early = clock_now().saturating_duration_since(self.opened) < Duration::from_millis(400);
-        if self.verdict.get_untracked().is_some() || approve && early {
+        // A window that comes up under the pointer takes the press meant for what was there: nothing
+        // approves for the first moment.
+        if self.verdict.get_untracked().is_some() || approve && !settled(self.shown) {
             return;
         }
         self.verdict.set(Some(approve));
@@ -140,6 +147,14 @@ impl Asking {
             set_timeout(Duration::from_millis(180), || answer(true));
         } else {
             answer(false)
+        }
+    }
+
+    /// Approves from the keyboard, except in the first moment the window has it: those keys were
+    /// meant for the app it took it from.
+    fn approve_by_key(self) {
+        if settled(self.keyed) {
+            self.decide(true);
         }
     }
 }
@@ -842,8 +857,27 @@ pub fn App() -> impl IntoElement {
             let asking = Asking {
                 left: signal(request.seconds),
                 verdict: signal(None),
-                opened: clock_now(),
+                shown: signal(clock_now()),
+                keyed: signal(clock_now()),
             };
+            // A slow start shows the window more than a second after this runs: the first moment
+            // counts from the first time it is on the screen and the first time it has the keyboard.
+            let this = current_window();
+            let seen = stored((false, false));
+            effect({
+                let this = this.clone();
+                move || {
+                    let Some(state) = this.state() else { return };
+                    let (shown, keyed) = seen.get();
+                    if state.visible && !shown {
+                        asking.shown.set(clock_now());
+                    }
+                    if state.visible && !shown || state.focused && !keyed {
+                        asking.keyed.set(clock_now());
+                    }
+                    seen.replace((shown || state.visible, keyed || state.focused));
+                }
+            });
             set_interval(Duration::from_secs(1), move || {
                 asking
                     .left
@@ -853,11 +887,10 @@ pub fn App() -> impl IntoElement {
                 }
             });
             on_key("escape", move |_| asking.decide(false));
-            on_key("mod+enter", move |_| asking.decide(true));
+            on_key("mod+enter", move |_| asking.approve_by_key());
             if !corner_card {
                 // Showing only asks macOS for the keyboard, which it refuses while another app is in
                 // front; focus() takes it, as the JXA window's activateIgnoringOtherApps did.
-                let this = current_window();
                 set_timeout(Duration::ZERO, move || this.focus());
             }
             view()
