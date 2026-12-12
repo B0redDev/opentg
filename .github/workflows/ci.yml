@@ -30,3 +30,27 @@ jobs:
       - if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libgtk-4-dev
       - run: cargo clippy --locked --manifest-path window/Cargo.toml -- -D warnings
+
+  # The window on a real Mac (arm64): slip and chat take the keyboard from the app in front, corner never does.
+  window-macos:
+    runs-on: macos-latest
+    defaults:
+      run:
+        working-directory: window
+    steps:
+      - uses: actions/checkout@v5
+      - run: cargo build --locked
+      - run: mkdir -p shots && osascript -l JavaScript macos-probe.js "$PWD/target/debug/opentg-window" "$PWD/shots"
+      # Temporary: the probe against v0.3.0-rc.1, which has the focus bug, to see that it catches it here.
+      - if: always()
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download v0.3.0-rc.1 -p 'opentg-darwin-arm64.tar.gz' -O - | tar xz opentg-window
+          mkdir -p shots-rc1 && osascript -l JavaScript macos-probe.js "$PWD/opentg-window" "$PWD/shots-rc1"
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-window-shots
+          path: window/shots*
