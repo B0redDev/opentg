@@ -72,8 +72,10 @@ has checked yet.
   still never takes it. Not in a release yet.
 - Checked on arm64 by CI: the `window-macos` job (`macos-latest`) builds the window and runs
   `window/macos-probe.js`, which opens each layout with Calculator in front, posts keys and screenshots it (the
-  `macos-window-shots` artifact). It passes: slip and chat take the keyboard, Escape denies, a `⌘↵` 200 ms after
-  the window shows is ignored and one at 1 s approves, the keyboard returns to Calculator, the corner leaves it there.
+  `macos-window-shots` artifact). It passes: slip and chat take the keyboard, Escape denies, `⌘↵` approves, the
+  keyboard returns to Calculator, the corner leaves it there. The 400 ms guard is not in it: one run saw a `⌘↵` 200 ms
+  after the window showed ignored and one at 1 s approve, but on a busy runner a key posted at 300 ms reached the
+  window after 1 s and approved.
   Against `v0.3.0-rc.1` it failed where it should (slip and chat left the keyboard to Calculator). The probe starts
   the window through a shell: an NSTask of the script itself got the keyboard only for its first window.
 - Written, Windows (plan step 5): the state directory in `%APPDATA%\opentg`; `explorer` opens addresses; a
