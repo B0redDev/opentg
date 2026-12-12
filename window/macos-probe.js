@@ -84,7 +84,8 @@ const slip = trial('slip', [[1000, ESCAPE, false]], 3000)
 passed &= check('slip: takes the keyboard from Calculator', slip.fronts[0] !== 'Calculator', slip)
 passed &= check('slip: Escape denies', slip.answer === 'deny', slip)
 passed &= check('slip: the keyboard goes back to Calculator', slip.after === 'Calculator', slip)
-// Not the 400 ms guard: on a busy runner a key posted 300 ms in reached the window after 1 s.
+// Not the 400 ms guard: it counts from when the content is built, not from when the window shows, so
+// a key soon after a slow window appears can approve. No fixed delay here tests it on a busy runner.
 const chat = trial('chat', [[1000, RETURN, true]], 3000)
 passed &= check('chat: takes the keyboard from Calculator', chat.fronts[0] !== 'Calculator', chat)
 passed &= check('chat: Cmd+Enter approves', chat.answer === 'approve', chat)

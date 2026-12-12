@@ -73,9 +73,11 @@ has checked yet.
 - Checked on arm64 by CI: the `window-macos` job (`macos-latest`) builds the window and runs
   `window/macos-probe.js`, which opens each layout with Calculator in front, posts keys and screenshots it (the
   `macos-window-shots` artifact). It passes: slip and chat take the keyboard, Escape denies, `⌘↵` approves, the
-  keyboard returns to Calculator, the corner leaves it there. The 400 ms guard is not in it: one run saw a `⌘↵` 200 ms
-  after the window showed ignored and one at 1 s approve, but on a busy runner a key posted at 300 ms reached the
-  window after 1 s and approved.
+  keyboard returns to Calculator, the corner leaves it there. The 400 ms guard is not in it (see below).
+- Open, the 400 ms guard: `Asking.opened` is set when the content is built (`src/lib.rs`), not when the window is
+  on screen. On one CI run the window showed 1.5 s after it started, and a `⌘↵` 325 ms after it showed approved
+  (Calculator had the keyboard back before the second key, at 1.2 s). On a fast start (220 ms) the same early key
+  was ignored. The guard should count from when the window shows or takes the keyboard.
   Against `v0.3.0-rc.1` it failed where it should (slip and chat left the keyboard to Calculator). The probe starts
   the window through a shell: an NSTask of the script itself got the keyboard only for its first window.
 - Written, Windows (plan step 5): the state directory in `%APPDATA%\opentg`; `explorer` opens addresses; a
