@@ -1,5 +1,5 @@
 import { existsSync, mkdirSync, readdirSync, statSync } from 'node:fs'
-import { homedir, userInfo } from 'node:os'
+import { homedir } from 'node:os'
 import { join } from 'node:path'
 
 // Set by the release build; a checkout has none.
@@ -21,19 +21,34 @@ export const LOG = join(HOME, 'daemon.log')
 export const WRITES = join(HOME, 'writes.log')
 export const DOWNLOADS = join(homedir(), 'Downloads/opentg')
 
+// Replaces the folder's whole access list with one entry, the user's, which the files in it inherit (the socket,
+// secrets.json): nothing inherited from above, nothing left of a list it was made with.
+const OWNER_ONLY = `
+$ErrorActionPreference = 'Stop'
+$list = New-Object System.Security.AccessControl.DirectorySecurity
+$list.SetAccessRuleProtection($true, $false)
+$me = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+$rule = New-Object System.Security.AccessControl.FileSystemAccessRule($me, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow')
+$list.AddAccessRule($rule)
+(Get-Item -LiteralPath $env:OPENTG_KEEP -Force).SetAccessControl($list)`
+
 /** Makes HOME, for this user alone: mode 700, and on Windows, which has no modes, an access list of that one user. */
 export function makeHome(): void {
   mkdirSync(HOME, { recursive: true, mode: 0o700 })
   if (!WINDOWS) return
-  const { USERDOMAIN, USERNAME } = process.env
-  const user = USERDOMAIN && USERNAME ? `${USERDOMAIN}\\${USERNAME}` : userInfo().username
-  // Drops what the folder inherits (outside the profile, every user of the machine) and gives the files in it the
-  // same list: the socket and secrets.json. Done each time, as a folder made earlier has the list it was made with.
-  // ponytail: a folder another user made first keeps the rights they gave themselves; check its owner if that matters.
-  const done = Bun.spawnSync(['icacls', HOME, '/inheritance:r', '/grant:r', `${user}:(OI)(CI)F`], { windowsHide: true })
+  // Checked each time, as a folder made earlier has the list it was made with: icacls answers in milliseconds, and
+  // PowerShell, which takes a second, runs only until the list is one entry of the folder's own.
+  const list = Bun.spawnSync(['icacls', HOME], { windowsHide: true }).stdout.toString()
+  if (list.match(/:\(/g)?.length === 1 && list.includes(':(OI)(CI)(F)')) return
+  // The path goes by the environment, not in the script.
+  // ponytail: a folder another user owns can be given back its old list by them; check the owner if that matters.
+  const done = Bun.spawnSync(['powershell', '-NoProfile', '-NonInteractive', '-Command', OWNER_ONLY], {
+    env: { ...process.env, OPENTG_KEEP: HOME },
+    windowsHide: true,
+  })
   if (done.exitCode === 0) return
   const why = (done.stdout.toString() + done.stderr.toString()).trim()
-  throw new Error(`Could not keep ${HOME} to ${user} alone, so nothing is stored there: ${why}`)
+  throw new Error(`Could not keep ${HOME} to you alone, so nothing is stored there: ${why}`)
 }
 
 /** The command that opens an address in the user's browser. */
