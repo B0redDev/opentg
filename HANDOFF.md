@@ -60,8 +60,16 @@ has checked yet.
   and scrolled to its end; the countdown printing `deny`; a 500 ms hold not approving and a full one approving; a
   Cmd+Enter in the first 400 ms ignored and one after it approving; the daemon spawning the real binary and killing
   it when its time is up.
-- Seen on macOS, before this round and by its bounds only: the window opened frameless and on top, but not focused.
-  Check that first (`activate`, the `Accessory` policy in `src/main.rs`).
+- Seen on macOS 26.7.3 (Intel, in a QEMU/KVM VM made with simbox, VMware SVGA with no GPU), with the darwin-x64
+  package of `v0.3.0-rc.1`: all three layouts drawn as in `docs/`, light and dark, sized to their content, frameless
+  and on top; `⌘↵` in the key hints; the corner at the top right, 16 px in; the corner leaving the keyboard to the
+  app in front, a short press doing nothing and a full hold approving on the first press; a click on Deny answering.
+- Found there and fixed: slip and chat took the keyboard only while the terminal that started them was in front.
+  nsh shows a window with `NSApplication.activate()`, which since macOS 14 only asks, and macOS refused it with
+  another app in front or for a window started over SSH. They now call `current_window().focus()` once shown, which
+  nsh does with `activateIgnoringOtherApps`, as the JXA window did. Built in the VM and seen: Escape and `⌘↵`
+  reach the window with Calculator in front and over SSH, the keyboard returns to Calculator after, and the corner
+  still never takes it. Not in a release yet.
 - Written, Windows (plan step 5): the state directory in `%APPDATA%\opentg`; `explorer` opens addresses; a
   hidden answer read by PowerShell's `Read-Host -AsSecureString`; the daemon started with `windowsHide`; a compiled
   binary recognised by its `B:/~BUN/` path; `windows-x64` in the release (`opentg.exe` and `opentg-window.exe` in a
@@ -76,7 +84,7 @@ has checked yet.
   on top, the corner at the top right, `deny` when its time is up; a compiled `opentg.exe` that starts its daemon,
   finds `opentg-window.exe` beside it, and `install.ps1` from a local copy of a release (installing over itself,
   refusing a bad checksum). Credential Manager keeps up to about 1200 characters: a session is about 550.
-- Next: the macOS check above, with the darwin package of `v0.3.0-rc.1`; then the merge and a real release.
+- Next: an arm64 Mac, if one is at hand (the VM is Intel); then the merge and a real release.
 
 ## Plan
 
@@ -149,13 +157,10 @@ is at `github.com/longbridge/nsh`; `examples/tasks-rs` and `examples/gallery-rs/
 
 ## Not verified, or not like the page yet
 
-- macOS since the layouts were written, and the focus there (see State).
+- macOS on arm64 (the check above ran on Intel), and the 400 ms guard there: it ran on Linux only.
 - Placement: slip and chat open centred; the page put them in the upper third of the screen, which needs the height
   first (`current_window().set_bounds` once laid out).
 - Times not today's show as they arrive (`2026-12-02 14:02`); the page wrote them in the user's locale.
-- Whether a `Panel` with `activate` and `focusable` off still takes clicks on the first press on macOS (the JXA
-  window needed `acceptsFirstMouse` and a non-activating panel for that).
-- `size_to_content` on a frameless transparent window on macOS (it works on GTK and Windows).
 - Windows: nobody has typed a hidden answer in a real console (PowerShell masks it there; from WSL it could not be
   driven), nor pressed the window's keys or its hold button.
 - Linux needs GTK 4.14 or later; on Wayland the compositor places windows, so the corner may not land in the corner.

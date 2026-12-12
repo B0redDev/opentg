@@ -9,7 +9,7 @@ use nsh_core::desktop::{
     SizeToContent, WindowAttributes, WindowFrameStyle, WindowKind, WindowLevel, WindowPosition,
     Workspaces,
 };
-use nsh_core::element::desktop::{displays, window as app_window};
+use nsh_core::element::desktop::{current_window, displays, window as app_window};
 use nsh_core::prelude::*;
 use nsh_core::time::{Instant, now as clock_now};
 use serde::Deserialize;
@@ -854,6 +854,12 @@ pub fn App() -> impl IntoElement {
             });
             on_key("escape", move |_| asking.decide(false));
             on_key("mod+enter", move |_| asking.decide(true));
+            if !corner_card {
+                // Showing only asks macOS for the keyboard, which it refuses while another app is in
+                // front; focus() takes it, as the JXA window's activateIgnoringOtherApps did.
+                let this = current_window();
+                set_timeout(Duration::ZERO, move || this.focus());
+            }
             view()
                 .w(px(layout.width() as f32))
                 .max_h(px(640.0))
