@@ -860,8 +860,8 @@ pub fn App() -> impl IntoElement {
         .default_position(position)
         .attributes(attributes)
         .content(move || {
-            let deadline =
-                std::time::SystemTime::now() + Duration::from_secs(request.seconds.into());
+            let limit = Duration::from_secs(request.seconds.into());
+            let (wall, started) = (std::time::SystemTime::now() + limit, clock_now());
             let asking = Asking {
                 left: signal(request.seconds),
                 verdict: signal(None),
@@ -886,9 +886,10 @@ pub fn App() -> impl IntoElement {
                     seen.replace((shown || state.visible, keyed || state.focused));
                 }
             });
-            // Counted from a deadline on the wall clock, which keeps going while the machine sleeps.
+            // The wall clock keeps going while the machine sleeps, the monotonic one cannot be set back:
+            // whichever runs out first ends it.
             set_interval(Duration::from_secs(1), move || {
-                let left = deadline
+                let by_wall = wall
                     .duration_since(std::time::SystemTime::now())
                     .unwrap_or_default();
                 asking.left.set(left.as_secs_f32().ceil() as u32);

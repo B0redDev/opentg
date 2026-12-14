@@ -109,8 +109,8 @@ Linux it needs GTK 4.14 or later (Ubuntu 24.04, Fedora 40 and newer); where it c
 runs from a checkout, opentg shows the same window as a page: on macOS in a window without a frame, on Linux in a
 Chromium app window when a Chromium browser is installed, in a tab of your browser otherwise.
 
-The window shows a file by where it really is, links resolved, and opentg opens it before asking, so what goes is
-the file you approved. Logging out asks too.
+The window shows a file by where it really is, links resolved, and opentg reads it before asking, so what goes is
+the file as it was when you approved it. Logging out asks too, unless the policy is `agent`.
 
 Whatever the policy:
 

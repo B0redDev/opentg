@@ -62,16 +62,16 @@ interface Written {
   replace?: boolean
 }
 
-/** A file to send, opened before the user is asked, so that what goes is what they approved. */
+/** A file to send, read before the user is asked, so that what goes is what they approved. */
 interface Pinned {
-  fd: number
+  bytes: Uint8Array
   /** Where it really is, links resolved: the window shows this. */
   path: string
   name: string
-  size: number
 }
 
-function pin(path: string): Pinned {
+// shortcut: the whole file is held in memory until it is sent; stream from a private copy if large videos matter.
+async function pin(path: string): Promise<Pinned> {
   const missing = new Error(`No file at absolute path ${path}`)
   if (!isAbsolute(path)) throw missing
   let fd: number
@@ -87,10 +87,9 @@ function pin(path: string): Pinned {
     const named = statSync(real)
     if (!opened.isFile() || opened.ino !== named.ino || opened.dev !== named.dev)
       throw new Error(`${path} is not a regular file, or it changed while it was opened.`)
-    return { fd, path: real, name: basename(path), size: opened.size }
-  } catch (error) {
+    return { bytes: await Bun.file(fd).bytes(), path: real, name: basename(path) }
+  } finally {
     closeSync(fd)
-    throw error
   }
 }
 
@@ -106,9 +105,13 @@ export function client(apiId: number, apiHash: string, updates = false): Telegra
 
 export async function connect(): Promise<Handlers> {
   const config = loadConfig()
-  const saved = await openStore(config.store).read()
-  const { apiId, apiHash, session, writes = legacyWrites() ?? 'dialog' } = saved
+  const store = openStore(config.store)
+  const { apiId, apiHash, session, writes: stored } = await store.read()
   if (!apiId || !apiHash || !session) throw new Error('Not logged in: run `opentg setup` in a terminal.')
+  // A stricter policy of a config from before 0.3.1 moves into the store, where editing the config cannot undo it.
+  const legacy = stored ? undefined : legacyWrites()
+  if (legacy) await store.save({ apiId, apiHash, session, writes: legacy })
+  const writes = stored ?? legacy ?? 'dialog'
   const tg = client(apiId, apiHash, true)
   await tg.importSession(session)
   await tg.connect()
@@ -289,7 +292,7 @@ export function handlers(tg: TelegramClient, me: string, options: Options = {}):
       before,
       subject: touched.slice(answered.length).flat(),
       text,
-      files: files.map(file => `${file.path}, ${size(file.size)}`),
+      files: files.map(file => `${file.path}, ${size(file.bytes.length)}`),
       notes,
     }
   }
@@ -316,19 +319,15 @@ export function handlers(tg: TelegramClient, me: string, options: Options = {}):
       const ids = [...(args.message_ids ?? []), ...(args.message_id === undefined ? [] : [args.message_id])]
       await present(args.from_chat_id ?? args.chat_id, ids)
       const files: Pinned[] = []
-      try {
-        for (const path of args.files ?? []) files.push(pin(path))
-        // A draft that replaces the user's own unsent text asks too: that text would be lost.
-        const prompted = !spec.unprompted || args.replace
-        if (writes === 'dialog' && prompted && !(await ask(await describe(name, args, files))))
-          throw new Error('The user did not approve it: nothing was done.')
-        const result = await run(args, chat, files)
-        written.push(Date.now())
-        await appendFile(WRITES, `${JSON.stringify({ at: new Date().toISOString(), tool: name, result })}\n`)
-        return result
-      } finally {
-        for (const file of files) closeSync(file.fd)
-      }
+      for (const path of args.files ?? []) files.push(await pin(path))
+      // A draft that replaces the user's own unsent text asks too: that text would be lost.
+      const prompted = !spec.unprompted || args.replace
+      if (writes === 'dialog' && prompted && !(await ask(await describe(name, args, files))))
+        throw new Error('The user did not approve it: nothing was done.')
+      const result = await run(args, chat, files)
+      written.push(Date.now())
+      await appendFile(WRITES, `${JSON.stringify({ at: new Date().toISOString(), tool: name, result })}\n`)
+      return result
     })
 
   // The updates of every chat cost traffic and memory for as long as they flow: they flow only while a call waits.
@@ -553,7 +552,7 @@ export function handlers(tg: TelegramClient, me: string, options: Options = {}):
       const params = { replyTo: args.reply_to, threadId: args.topic_id, silent: args.silent, schedule }
       const attach = args.uncompressed ? InputMedia.document : InputMedia.auto
       const medias = files.map((file, index) =>
-        attach(Bun.file(file.fd), { fileName: file.name, caption: index ? undefined : body }),
+        attach(file.bytes, { fileName: file.name, caption: index ? undefined : body }),
       )
       const [single] = medias
       const sent =
