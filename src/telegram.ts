@@ -141,7 +141,9 @@ function kindOf(peer: Peer): 'user' | 'bot' | 'group' | 'channel' {
   return peer.chatType === 'channel' ? 'channel' : 'group'
 }
 
-const when = (date: Date) => date.toLocaleString('sv').slice(0, 16)
+// Telegram dates a message scheduled to go out when the recipient comes online at this second.
+const WHEN_ONLINE = 0x7ffffffe * 1000
+const when = (date: Date) => (date.getTime() === WHEN_ONLINE ? 'when online' : date.toLocaleString('sv').slice(0, 16))
 const fold = (text: string) => text.normalize('NFD').replace(/\p{M}/gu, '').toLowerCase()
 
 /** A name as people read it: no control or direction-changing characters, which could forge rows or reorder what the user sees. */

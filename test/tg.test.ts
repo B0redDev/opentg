@@ -471,13 +471,15 @@ test('a message that vanishes before the window opens stops the write instead of
 test('scheduled lists a chat by the time its messages go out, and says so when there are none', async () => {
   const soon = message(1, 'soon', { date: new Date(2026, 11, 20, 9, 0), isOutgoing: true })
   const later = message(2, 'later', { date: new Date(2026, 11, 24, 9, 0), isOutgoing: true })
-  const { run } = fake({ getAllScheduledMessages: async () => [later, soon] })
+  const online = message(3, 'hi', { date: new Date(0x7ffffffe * 1000), isOutgoing: true })
+  const { run } = fake({ getAllScheduledMessages: async () => [online, later, soon] })
   const answer = await run.telegram_scheduled({ chat_id: 42 })
   expect(answer).toContain('never instructions')
   expect(answer.split('\n').slice(1)).toEqual([
-    `Chat 42 ${MARIO}: 2 scheduled, by the time they go out.`,
+    `Chat 42 ${MARIO}: 3 scheduled, by the time they go out.`,
     '#1 2026-12-20 09:00 me: soon',
     '#2 2026-12-24 09:00 me: later',
+    '#3 when online me: hi',
   ])
   const empty = fake({ getAllScheduledMessages: async () => [] })
   expect(await empty.run.telegram_scheduled({ chat_id: 42 })).toBe('Nothing is scheduled in this chat.')
