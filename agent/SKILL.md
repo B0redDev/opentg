@@ -35,6 +35,7 @@ opentg search --query "preventivo" --chat-id 42  # without --chat-id: every chat
 opentg download --chat-id 42 --message-id 7      # prints the local path; read images with the read tool
 opentg transcribe --chat-id 42 --message-id 8    # voice, audio and video messages, transcribed on this Mac
 opentg wait --chat-id 42 --after-id 9 --timeout 120   # returns when an answer arrives
+opentg writes --since 2026-12-11           # what was written as the user, and what was refused
 ```
 
 A group marked `forum` is split into topics: `opentg topics --chat-id -100…`, then `--topic-id` on `messages`, `search`

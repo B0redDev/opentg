@@ -121,6 +121,8 @@ Whatever the policy:
   are refused;
 - one write touches at most 30 messages or 10 files, and a scheduled send takes a local `YYYY-MM-DDTHH:MM`.
 
+`opentg writes` shows that log: what was tried, sent, denied or failed, newest last.
+
 ## Agents
 
 `opentg setup` finds omp, Claude Code and Codex, gives each the opentg skill, and adds the rules that make it ask
