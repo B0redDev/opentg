@@ -892,7 +892,10 @@ pub fn App() -> impl IntoElement {
                 let by_wall = wall
                     .duration_since(std::time::SystemTime::now())
                     .unwrap_or_default();
-                asking.left.set(left.as_secs_f32().ceil() as u32);
+                let by_clock = limit.saturating_sub(clock_now().saturating_duration_since(started));
+                asking
+                    .left
+                    .set(by_wall.min(by_clock).as_secs_f32().ceil() as u32);
                 if asking.left.get_untracked() == 0 {
                     asking.decide(false);
                 }
