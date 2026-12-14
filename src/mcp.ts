@@ -23,7 +23,7 @@ export async function mcp(): Promise<void> {
       },
       async (args): Promise<CallToolResult> => {
         try {
-          return { content: [{ type: 'text', text: await call(name, args) }] }
+          return { content: [{ type: 'text', text: await call(name, args, true, 'mcp') }] }
         } catch (error) {
           const text = error instanceof Error ? error.message : String(error)
           return { isError: true, content: [{ type: 'text', text }] }

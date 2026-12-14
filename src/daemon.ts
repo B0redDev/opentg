@@ -5,7 +5,7 @@ import { calls } from './approval.ts'
 import { build, HOME, makeHome, SOCKET } from './paths.ts'
 import { BODY, limitOf, up } from './rpc.ts'
 
-type Run = (args: unknown) => Promise<string>
+type Run = (args: unknown, via?: 'mcp') => Promise<string>
 type Handlers = Record<string, Run>
 
 /** Calls running at once; a ping or a stop does not count. */
@@ -18,7 +18,7 @@ const LOCK = join(HOME, 'daemon.lock')
 const LOCK_STALE = 30_000
 /** Tool calls still running, answered or not. */
 const working = new Set<Promise<unknown>>()
-const Request = z.object({ tool: z.string(), args: z.unknown() })
+const Request = z.object({ tool: z.string(), args: z.unknown(), via: z.literal('mcp').optional() })
 const Stop = z.object({ build: z.string().optional() })
 
 /** The work's result, or the signal's reason once it fires; the work itself cannot be cancelled. */
@@ -32,11 +32,11 @@ function within<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
 /** Serves the tools on `socket`; `stamp` is the build it answers a ping with, `stop` ends the daemon. */
 export function listen(socket: string, ready: Promise<Handlers>, stamp: string, stop: () => void) {
   let running = 0
-  const dispatch = async (tool: string, args: unknown) => {
+  const dispatch = async (tool: string, args: unknown, via?: 'mcp') => {
     const handlers = await ready
     const run = Object.hasOwn(handlers, tool) ? handlers[tool] : undefined
     if (!run) throw new Error(`Unknown tool ${tool}`)
-    return run(args)
+    return run(args, via)
   }
   return Bun.serve({
     unix: socket,
@@ -50,7 +50,7 @@ export function listen(socket: string, ready: Promise<Handlers>, stamp: string, 
             ? new Error('The request took too long to arrive: nothing was done.')
             : error
         })
-        const { tool, args } = Request.parse(body)
+        const { tool, args, via } = Request.parse(body)
         if (tool === 'ping') return Response.json({ ok: stamp })
         if (tool === 'stop') {
           // A call that found the daemon old stops that one: not the newer one that another call just started.
@@ -66,7 +66,7 @@ export function listen(socket: string, ready: Promise<Handlers>, stamp: string, 
         // Counted until the call ends, not until it is given up on: it goes on running.
         const limit = AbortSignal.timeout(limitOf(tool))
         running++
-        const work = calls.run(limit, () => dispatch(tool, args))
+        const work = calls.run(limit, () => dispatch(tool, args, via))
         working.add(work)
         const done = () => {
           running--

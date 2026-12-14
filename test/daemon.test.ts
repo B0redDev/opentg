@@ -18,15 +18,16 @@ const server = listen(
       await gate.promise
       return 'held'
     },
+    via: async (_args, via) => String(via),
   }),
   'stamp-1',
   () => stopped++,
 )
 afterAll(() => server.stop(true))
 
-const post = (tool: string, args: unknown = {}) =>
-  fetch('http://tg/', { unix: socket, method: 'POST', body: JSON.stringify({ tool, args }) })
-const say = async (tool: string, args?: unknown) => (await post(tool, args)).json()
+const post = (tool: string, args: unknown = {}, via?: string) =>
+  fetch('http://tg/', { unix: socket, method: 'POST', body: JSON.stringify({ tool, args, via }) })
+const say = async (tool: string, args?: unknown, via?: string) => (await post(tool, args, via)).json()
 
 test('a request bigger than the limit is refused before it is read, and the daemon goes on', async () => {
   // Windows resets the connection where the others answer 413: either way the call never runs.
@@ -55,4 +56,10 @@ test('a stop that names another build leaves the daemon alone', async () => {
   expect(await say('stop', { build: 'stamp-1' })).toEqual({ ok: 'Stopped.' })
   expect(await say('stop')).toEqual({ ok: 'Stopped.' })
   expect(stopped).toBe(2)
+})
+
+test('a call carries where it came from to the tool, and only MCP is a known source', async () => {
+  expect(await say('via', {}, 'mcp')).toEqual({ ok: 'mcp' })
+  expect(await say('via')).toEqual({ ok: 'undefined' })
+  expect(await say('via', {}, 'other')).toHaveProperty('error')
 })

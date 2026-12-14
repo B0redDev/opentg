@@ -304,6 +304,22 @@ test('the draft and read-only policies refuse to send, whatever the caller asks'
   expect(readonly.calls).toEqual([])
 })
 
+test('a write that comes through MCP meets the window when the policy leaves it to the agent', async () => {
+  const asked: Approval[] = []
+  const { calls, run } = fake({}, { writes: 'agent', ask: refuse(asked) })
+  await expect(run.telegram_send({ ...to, text: 'hi' }, 'mcp')).rejects.toThrow('did not approve')
+  expect(asked).toHaveLength(1)
+  expect(calls).toEqual([])
+  await run.telegram_send({ ...to, text: 'hi' })
+  expect(asked).toHaveLength(1)
+  expect(calls.map(([name]) => name)).toEqual(['sendText'])
+
+  const drafts = fake({}, { writes: 'draft', ask: refuse(asked) })
+  await expect(drafts.run.telegram_send({ ...to, text: 'hi' }, 'mcp')).rejects.toThrow('drafts only')
+  expect(asked).toHaveLength(1)
+  expect(drafts.calls).toEqual([])
+})
+
 test('a write reaches only messages of the chat it names', async () => {
   const asked: Approval[] = []
   // mtcute gives null for an id that belongs to another chat.

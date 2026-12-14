@@ -17,8 +17,8 @@ const START = 30_000
 
 const Reply = z.object({ ok: z.string().optional(), error: z.string().optional() })
 
-async function post(tool: string, args: unknown): Promise<string> {
-  const body = JSON.stringify({ tool, args })
+async function post(tool: string, args: unknown, via?: 'mcp'): Promise<string> {
+  const body = JSON.stringify({ tool, args, via })
   if (Buffer.byteLength(body) > BODY) throw new Error(`Too much to send in one call: the limit is ${BODY} bytes.`)
   const quick = tool === 'ping' || tool === 'stop'
   const response = await fetch('http://tg/', {
@@ -70,7 +70,7 @@ async function start(): Promise<void> {
 }
 
 /** Runs a tool in the daemon; the ping keeps a write from ever being sent twice. */
-export async function call(tool: string, args: unknown = {}, autostart = true): Promise<string> {
+export async function call(tool: string, args: unknown = {}, autostart = true, via?: 'mcp'): Promise<string> {
   const stamp = await running()
   if (stamp === null && !autostart) throw new Error('The opentg daemon is not running.')
   if (autostart && stamp !== build()) {
@@ -79,5 +79,5 @@ export async function call(tool: string, args: unknown = {}, autostart = true): 
     if (stamp !== null) await post('stop', { build: stamp }).catch(() => {})
     await start()
   }
-  return post(tool, args)
+  return post(tool, args, via)
 }
