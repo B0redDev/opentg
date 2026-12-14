@@ -1,28 +1,28 @@
 class Opentg < Formula
   desc "Your own Telegram account from the command line, for you and your agents"
   homepage "https://github.com/B0redDev/opentg"
-  version "0.3.1"
+  version "0.3.2"
   license "MIT"
 
   on_macos do
     on_arm do
-      url "https://github.com/B0redDev/opentg/releases/download/v0.3.1/opentg-darwin-arm64.tar.gz"
-      sha256 "815e5a8e54ace0bd783c481af7563889c419488da2c96beaca2313c062b47051"
+      url "https://github.com/B0redDev/opentg/releases/download/v0.3.2/opentg-darwin-arm64.tar.gz"
+      sha256 "fbd28108a9add2867630b3662881e19a3aeaa5a306e6ced87e3f6117a52f06c8"
     end
     on_intel do
-      url "https://github.com/B0redDev/opentg/releases/download/v0.3.1/opentg-darwin-x64.tar.gz"
-      sha256 "c31184a59e3a4cffff3bf532661c5a4fd1598aebcb7e092f2b5b27f2cd3f6982"
+      url "https://github.com/B0redDev/opentg/releases/download/v0.3.2/opentg-darwin-x64.tar.gz"
+      sha256 "cc5053be2ac4bc58690cafec24b2ef5644f2b4d509d3d5e276a102e74fdb001c"
     end
   end
 
   on_linux do
     on_arm do
-      url "https://github.com/B0redDev/opentg/releases/download/v0.3.1/opentg-linux-arm64.tar.gz"
-      sha256 "68e5b88d71de85e669528a13a532bc449faa6fece0a20aa732d2b134269724ac"
+      url "https://github.com/B0redDev/opentg/releases/download/v0.3.2/opentg-linux-arm64.tar.gz"
+      sha256 "3ce3b60faaa7e562707e8dff11a4e37490050f7a311c5172fb5ae00f4f8b5499"
     end
     on_intel do
-      url "https://github.com/B0redDev/opentg/releases/download/v0.3.1/opentg-linux-x64.tar.gz"
-      sha256 "32dc0a32d5cc6be752e19618c2e903479da199ca696310ec0a2f30cd85a7e53d"
+      url "https://github.com/B0redDev/opentg/releases/download/v0.3.2/opentg-linux-x64.tar.gz"
+      sha256 "7776a9f44af05a4ee361666a2d8e1238e9d5f957fe4a1c546a503b1354200db3"
     end
   end
 
