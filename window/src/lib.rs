@@ -4,6 +4,7 @@ use std::io::{Read, Write};
 use std::sync::LazyLock;
 use std::time::{Duration, SystemTime};
 
+use chrono::{Datelike, NaiveDate, NaiveDateTime};
 use nsh_core::canvas::{LineCap, LineJoin, svg_path};
 use nsh_core::desktop::{
     SizeToContent, WindowAttributes, WindowFrameStyle, WindowKind, WindowLevel, WindowPosition,
@@ -127,6 +128,48 @@ fn now(color: AdaptiveColor) -> Hsla {
 /// The colour of what approves: red for a deletion.
 fn go() -> AdaptiveColor {
     if request().danger { DANGER } else { ACCENT }
+}
+
+/// How long the question lasts, counted by the wall clock and by the monotonic one.
+#[derive(Clone, Copy)]
+struct Deadline {
+    limit: Duration,
+    wall: SystemTime,
+    started: Instant,
+}
+
+/// What is left of `limit`: the wall clock keeps going while the machine sleeps, the monotonic one cannot be
+/// set back, so whichever runs out first ends it.
+fn remaining(limit: Duration, wall_left: Duration, elapsed: Duration) -> Duration {
+    wall_left.min(limit.saturating_sub(elapsed))
+}
+
+/// Whole seconds to show for `left`: a started second still counts.
+fn ceil_secs(left: Duration) -> u32 {
+    let whole = left
+        .as_secs()
+        .saturating_add(u64::from(left.subsec_nanos() > 0));
+    u32::try_from(whole).unwrap_or(u32::MAX)
+}
+
+impl Deadline {
+    fn new(seconds: u32) -> Self {
+        let limit = Duration::from_secs(seconds.into());
+        Self {
+            limit,
+            wall: SystemTime::now() + limit,
+            started: clock_now(),
+        }
+    }
+
+    fn left(self) -> Duration {
+        let wall_left = self
+            .wall
+            .duration_since(SystemTime::now())
+            .unwrap_or_default();
+        let elapsed = clock_now().saturating_duration_since(self.started);
+        remaining(self.limit, wall_left, elapsed)
+    }
 }
 
 /// The question on the screen: how long it has left, and the answer once given.
@@ -811,14 +854,28 @@ fn corner(asking: Asking) -> View {
         );
     let more = scroll().flex_shrink(1.0).min_h(px(0.0)).mt(px(10.0)).child(
         view()
-            .tooltip(text("Show all of it"))
-            .on_press(move || open.update(|open| *open = !*open))
-            .child(
-                text(everything)
-                    .text_size(px(14.0))
-                    .line_height(px(20.3))
-                    .number_of_lines(move || if open.get() { 0_u32 } else { 2 }),
-            ),
+            .on_press(toggle)
+            .child(twin)
+            .child(corner_text(&body).number_of_lines(move || if open.get() { 0_u32 } else { 2 })),
+    );
+    let words = move || String::from(if open.get() { "Show less" } else { "Show all" });
+    let expand = when(
+        move || full.get() > FOLD,
+        move || {
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(4.0))
+                .mt(px(6.0))
+                .role(AccessibilityRole::Button)
+                .label(words)
+                .on_press(toggle)
+                .child(
+                    when(open, || icon("up", 14.0, || MUTED))
+                        .otherwise(|| icon("down", 14.0, || MUTED)),
+                )
+                .child(text(words).text_size(px(12.0)).text_color(MUTED))
+        },
     );
 
     let footer = view()
@@ -1048,4 +1105,164 @@ pub fn App() -> impl IntoElement {
                 .child((layout == Layout::Chat).then(|| chat(asking)))
                 .child(corner_card.then(|| corner(asking)))
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const REQUEST: &str = r#"{
+        "layout": "slip", "title": "Send to Mario Rossi?", "action": "Send", "danger": false,
+        "chat": { "name": "Mario Rossi", "detail": "@mariorossi · private chat" },
+        "before": [], "subject": [], "text": "Hello", "files": [], "notes": [], "seconds": 120
+    }"#;
+
+    fn request_with(text: &str) -> Request {
+        let mut request = parse(REQUEST.as_bytes()).unwrap();
+        request.text = text.to_owned();
+        request
+    }
+
+    fn bubble(text: &str) -> Bubble {
+        Bubble {
+            out: true,
+            from: "You".to_owned(),
+            text: text.to_owned(),
+            at: "2026-12-02 14:02".to_owned(),
+        }
+    }
+
+    fn day(year: i32, month: u32, day: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(year, month, day).unwrap()
+    }
+
+    #[test]
+    fn a_request_parses_and_one_past_the_cap_does_not() {
+        assert_eq!(parse(REQUEST.as_bytes()).unwrap().seconds, 120);
+        let padding = "a".repeat(REQUEST_LIMIT as usize);
+        let huge = REQUEST.replace("Hello", &padding);
+        assert!(parse(huge.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn a_request_that_is_not_one_is_refused() {
+        assert!(parse("{}".as_bytes()).is_err());
+        assert!(parse(REQUEST.replace("slip", "sidebar").as_bytes()).is_err());
+        assert!(parse(REQUEST.replace("120", "-1").as_bytes()).is_err());
+        assert!(parse("".as_bytes()).is_err());
+    }
+
+    #[test]
+    fn times_read_the_way_people_say_them() {
+        let today = day(2026, 12, 14);
+        assert_eq!(readable("2026-12-14 09:05", today), "09:05");
+        assert_eq!(readable("2026-12-13 23:59", today), "Yesterday 23:59");
+        assert_eq!(readable("2026-12-02 14:02", today), "2 Dec, 14:02");
+        assert_eq!(readable("2025-12-02 14:02", today), "2 Dec 2025, 14:02");
+        assert_eq!(readable("2026-12-31 08:00", today), "31 Dec, 08:00");
+    }
+
+    #[test]
+    fn yesterday_crosses_months_and_years() {
+        assert_eq!(
+            readable("2026-11-30 10:00", day(2026, 12, 1)),
+            "Yesterday 10:00"
+        );
+        assert_eq!(
+            readable("2025-12-31 10:00", day(2026, 1, 1)),
+            "Yesterday 10:00"
+        );
+    }
+
+    #[test]
+    fn a_time_that_is_not_one_stays_as_it_came() {
+        let today = day(2026, 12, 14);
+        assert_eq!(readable("", today), "");
+        assert_eq!(readable("last Tuesday", today), "last Tuesday");
+        assert_eq!(readable("2026-12-14", today), "2026-12-14");
+    }
+
+    #[test]
+    fn the_time_left_is_whichever_clock_runs_out_first() {
+        let (limit, second) = (Duration::from_secs(120), Duration::from_secs(1));
+        assert_eq!(remaining(limit, limit, Duration::ZERO), limit);
+        assert_eq!(remaining(limit, limit, 30 * second), 90 * second);
+        // The machine slept: the wall clock moved on while the monotonic one stood still.
+        assert_eq!(remaining(limit, 20 * second, 5 * second), 20 * second);
+        assert_eq!(remaining(limit, limit, 500 * second), Duration::ZERO);
+        assert_eq!(
+            remaining(limit, Duration::ZERO, Duration::ZERO),
+            Duration::ZERO
+        );
+        assert_eq!(
+            remaining(Duration::ZERO, Duration::ZERO, Duration::ZERO),
+            Duration::ZERO
+        );
+    }
+
+    #[test]
+    fn a_started_second_still_shows() {
+        assert_eq!(ceil_secs(Duration::ZERO), 0);
+        assert_eq!(ceil_secs(Duration::from_millis(1)), 1);
+        assert_eq!(ceil_secs(Duration::from_millis(118_990)), 119);
+        assert_eq!(ceil_secs(Duration::from_secs(120)), 120);
+        assert_eq!(ceil_secs(Duration::MAX), u32::MAX);
+    }
+
+    #[test]
+    fn the_button_fills_in_the_hold_time_and_not_before() {
+        assert_eq!(hold_step(0.0, true, HOLD_MS), 1.0);
+        assert!(hold_step(0.0, true, HOLD_MS - 1.0) < 1.0);
+        assert_eq!(hold_step(0.5, true, HOLD_MS / 2.0), 1.0);
+        assert_eq!(hold_step(0.0, true, 10.0 * HOLD_MS), 1.0);
+        assert_eq!(hold_step(0.25, true, 0.0), 0.25);
+    }
+
+    #[test]
+    fn the_button_empties_once_let_go() {
+        assert_eq!(hold_step(1.0, false, RELEASE_MS), 0.0);
+        assert_eq!(hold_step(0.5, false, RELEASE_MS / 2.0), 0.0);
+        assert!(hold_step(0.99, false, 1.0) < 0.99);
+        assert_eq!(hold_step(0.0, false, 10.0 * RELEASE_MS), 0.0);
+    }
+
+    #[test]
+    fn a_deletion_is_named_and_the_rest_is_not() {
+        assert_eq!(heading(true, 1), "Will be deleted");
+        assert_eq!(heading(true, 3), "Will be deleted");
+        assert_eq!(heading(false, 1), "Affected message");
+        assert_eq!(heading(false, 2), "Affected messages");
+    }
+
+    #[test]
+    fn the_destination_is_the_chat_and_what_is_known_of_it() {
+        let request = request_with("");
+        assert_eq!(
+            destination(&request.chat),
+            "Mario Rossi · @mariorossi · private chat"
+        );
+        let bare = Chat {
+            name: "Mario Rossi".to_owned(),
+            detail: String::new(),
+        };
+        assert_eq!(destination(&bare), "Mario Rossi");
+    }
+
+    #[test]
+    fn the_corner_shows_the_text_first_and_names_the_rest() {
+        let mut request = request_with("Hi Mario");
+        request.files = vec!["/tmp/contract.pdf, 212 KB".to_owned()];
+        request.before = vec![bubble("Are you there?")];
+        request.subject = vec![bubble("Old text"), bubble("")];
+        assert_eq!(
+            corner_body(&request),
+            "Hi Mario\nFile: /tmp/contract.pdf, 212 KB\nContext: Are you there?\nAffected message: Old text"
+        );
+        request.danger = true;
+        request.text.clear();
+        assert_eq!(
+            corner_body(&request),
+            "File: /tmp/contract.pdf, 212 KB\nContext: Are you there?\nWill be deleted: Old text"
+        );
+    }
 }
