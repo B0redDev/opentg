@@ -860,6 +860,8 @@ pub fn App() -> impl IntoElement {
         .default_position(position)
         .attributes(attributes)
         .content(move || {
+            let deadline =
+                std::time::SystemTime::now() + Duration::from_secs(request.seconds.into());
             let asking = Asking {
                 left: signal(request.seconds),
                 verdict: signal(None),
@@ -886,9 +888,10 @@ pub fn App() -> impl IntoElement {
             });
             // Counted from a deadline on the wall clock, which keeps going while the machine sleeps.
             set_interval(Duration::from_secs(1), move || {
-                asking
-                    .left
-                    .update(|seconds| *seconds = seconds.saturating_sub(1));
+                let left = deadline
+                    .duration_since(std::time::SystemTime::now())
+                    .unwrap_or_default();
+                asking.left.set(left.as_secs_f32().ceil() as u32);
                 if asking.left.get_untracked() == 0 {
                     asking.decide(false);
                 }
