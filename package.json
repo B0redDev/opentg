@@ -1,9 +1,17 @@
 {
   "name": "opentg",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "type": "module",
   "bin": {
     "opentg": "src/cli.ts"
+  },
+  "files": [
+    "src",
+    "agent",
+    "bun.lock"
+  ],
+  "engines": {
+    "bun": ">=1.4.5"
   },
   "scripts": {
     "check": "tsc --noEmit",

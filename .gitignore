@@ -1,1 +1,5 @@
 node_modules
+window/target
+.nsh
+dist
+build

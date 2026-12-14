@@ -1,8 +1,8 @@
-import { existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { z } from 'zod'
 import { type StoreConfig, WritePolicy } from './config.ts'
-import { HOME, makeHome } from './paths.ts'
+import { HOME, writePrivate } from './paths.ts'
 
 /** What a Telegram login needs, and the write policy, which travels with the session it guards. */
 export interface Secrets {
@@ -45,10 +45,7 @@ function file(): Store {
   return {
     where: `the file ${path}`,
     read: async () => parse(existsSync(path) ? readFileSync(path, 'utf8') : null),
-    save: async secrets => {
-      makeHome()
-      writeFileSync(path, JSON.stringify(secrets), { mode: 0o600 })
-    },
+    save: async secrets => writePrivate(path, JSON.stringify(secrets)),
   }
 }
 
@@ -57,13 +54,21 @@ const Item = z.looseObject({
   fields: z.array(z.looseObject({ id: z.string(), label: z.string(), type: z.string(), value: z.string().optional() })),
 })
 
+/** `op`, looked up once: a later call, with another PATH, must not run another program with the session. */
+let opPath: string | null | undefined
+function opBinary(): string {
+  opPath ??= Bun.which('op', { PATH: process.env.PATH })
+  if (!opPath) throw new Error('The 1Password command line tool (op) is not installed.')
+  return opPath
+}
+
 function onePassword(config: Extract<StoreConfig, { kind: '1password' }>): Store {
   const scope = [...(config.account ? ['--account', config.account] : []), '--vault', config.vault]
 
   const op = async (args: string[], stdin?: string): Promise<string> => {
     // op reads a template only from a real pipe, and Bun hands a child a socket: `cat |` makes one.
     const shell = stdin === undefined ? [] : ['sh', '-c', 'cat | "$@"', 'sh']
-    const proc = Bun.spawn([...shell, 'op', ...args, ...scope], {
+    const proc = Bun.spawn([...shell, opBinary(), ...args, ...scope], {
       stdin: stdin === undefined ? 'ignore' : new Blob([stdin]),
       stdout: 'pipe',
       stderr: 'pipe',
@@ -102,7 +107,7 @@ function onePassword(config: Extract<StoreConfig, { kind: '1password' }>): Store
 
     async save(secrets) {
       const fields = [
-        { id: 'api_id', label: 'api_id', type: 'STRING', value: String(secrets.apiId) },
+        { id: 'api_id', label: 'api_id', type: 'CONCEALED', value: String(secrets.apiId) },
         { id: 'api_hash', label: 'api_hash', type: 'CONCEALED', value: secrets.apiHash },
         { id: 'session', label: 'session', type: 'CONCEALED', value: secrets.session },
         ...(secrets.writes ? [{ id: 'writes', label: 'writes', type: 'STRING', value: secrets.writes }] : []),
@@ -120,14 +125,25 @@ function onePassword(config: Extract<StoreConfig, { kind: '1password' }>): Store
         await op(['item', 'create', '-'], JSON.stringify(template))
         return
       }
+      // The other stores keep exactly what is saved: a policy that is no longer set must not linger.
+      if (!secrets.writes) item.fields = item.fields.filter(f => f.label !== 'writes')
       for (const field of fields) {
         const existing = item.fields.find(f => f.label === field.label)
-        if (existing) existing.value = field.value
+        if (existing) Object.assign(existing, { type: field.type, value: field.value })
         else item.fields.push(field)
       }
       await op(['item', 'edit', item.id], JSON.stringify(item))
     },
   }
+}
+
+/**
+ * Clears the login and the policy from a store that is left for another: a config pointing back at it would
+ * otherwise bring the old session back, with the old, looser policy. The api_id and api_hash stay.
+ */
+export async function forget(store: Store): Promise<void> {
+  const { apiId = 0, apiHash = '', session, writes } = await store.read()
+  if (session || writes) await store.save({ apiId, apiHash, session: '' })
 }
 
 export function openStore(config: StoreConfig): Store {

@@ -18,7 +18,9 @@ const target = {
 }
 const limit = (fallback: number) => z.number().int().min(1).max(200).optional().describe(`Default ${fallback}`)
 const markdown = z.boolean().optional().describe('Parse text as Markdown (**bold**, `code`, [link](url)); default plain')
-const date = z.iso.date().optional().describe('YYYY-MM-DD')
+const date = z.iso.date().optional().describe('YYYY-MM-DD, your local time')
+// No more than the hourly ceiling of writes, which counts each message.
+const message_ids = z.array(z.number().int()).min(1).max(30).describe('Up to 30 message ids')
 const reply_to = z.number().int().optional().describe('Message id to reply to')
 const topic_id = z.number().int().optional().describe('Topic of a forum group, from the topics list')
 
@@ -64,7 +66,7 @@ export const tools = {
       from_id: z.number().int().optional().describe('Only messages by this user id; needs chat_id'),
       topic_id,
       since: date,
-      until: date,
+      until: date.describe('Last day to include, YYYY-MM-DD, your local time'),
       limit: limit(20),
     }),
   },
@@ -84,7 +86,8 @@ export const tools = {
   },
   telegram_download: {
     write: false,
-    description: 'Download the photo, file, video or voice message attached to a message. Returns the local path.',
+    description:
+      'Download the photo, file, video or voice message attached to a message. Returns the local path. Files over 1 GB are refused.',
     input: z.object({ chat_id, message_id }),
   },
   telegram_transcribe: {
@@ -98,7 +101,7 @@ export const tools = {
     input: z.object({
       ...target,
       text: z.string().optional(),
-      files: z.array(z.string()).optional().describe('Absolute paths; several files go as one album'),
+      files: z.array(z.string()).max(10).optional().describe('Up to 10 absolute paths; several files go as one album'),
       uncompressed: z.boolean().optional().describe('Send images and videos as documents, without compression'),
       reply_to,
       topic_id,
@@ -122,12 +125,12 @@ export const tools = {
   telegram_delete: {
     write: true,
     description: 'Delete messages for everyone in the chat.',
-    input: z.object({ ...target, message_ids: z.array(z.number().int()).min(1) }),
+    input: z.object({ ...target, message_ids }),
   },
   telegram_forward: {
     write: true,
     description: 'Forward messages from one chat to another; chat_id and chat_name are the destination.',
-    input: z.object({ ...target, from_chat_id: z.number().int(), message_ids: z.array(z.number().int()).min(1) }),
+    input: z.object({ ...target, from_chat_id: z.number().int(), message_ids }),
   },
   telegram_react: {
     write: true,

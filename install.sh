@@ -18,8 +18,12 @@ esac
 
 asset="opentg-$os-$arch.tar.gz"
 base="https://github.com/$repo/releases/latest/download"
-tmp="$(mktemp -d)"
+mkdir -p "$dir"
+# Inside the install dir, so that the final mv is a rename on one filesystem: a running opentg is replaced whole or not at all.
+tmp="$(mktemp -d "$dir/.opentg-install.XXXXXX")"
 trap 'rm -rf "$tmp"' EXIT
+# dash skips the EXIT trap on a signal: exiting runs it.
+trap 'exit 1' INT TERM
 
 curl -fsSL "$base/$asset" -o "$tmp/$asset"
 curl -fsSL "$base/checksums.txt" -o "$tmp/checksums.txt"
@@ -34,15 +38,16 @@ if [ -z "$expected" ] || [ "$expected" != "$actual" ]; then
   exit 1
 fi
 
-mkdir -p "$dir"
 tar -xzf "$tmp/$asset" -C "$tmp"
-mv "$tmp/opentg" "$dir/opentg"
-chmod +x "$dir/opentg"
+chmod +x "$tmp/opentg"
+mv -f "$tmp/opentg" "$dir/opentg"
 # The approval window; older releases have none.
 if [ -f "$tmp/opentg-window" ]; then
-  mv "$tmp/opentg-window" "$dir/opentg-window"
-  chmod +x "$dir/opentg-window"
+  chmod +x "$tmp/opentg-window"
+  mv -f "$tmp/opentg-window" "$dir/opentg-window"
 fi
+# A daemon of the old version keeps running its old code: stop it, the next command starts the new one.
+"$dir/opentg" daemon stop >/dev/null 2>&1 || true
 
 echo "opentg $("$dir/opentg" --version) installed in $dir."
 case ":$PATH:" in

@@ -9,6 +9,8 @@ $repo = 'B0redDev/opentg'
 $dir = if ($env:OPENTG_INSTALL_DIR) { $env:OPENTG_INSTALL_DIR } else { Join-Path $env:LOCALAPPDATA 'Programs\opentg' }
 # One build: Windows on ARM runs it emulated.
 $asset = 'opentg-windows-x64.zip'
+# The only files that are replaced: whatever else the archive or the folder holds stays as it is.
+$files = 'opentg.exe', 'opentg-window.exe'
 $base = "https://github.com/$repo/releases/latest/download"
 $tmp = Join-Path ([IO.Path]::GetTempPath()) ([Guid]::NewGuid())
 New-Item -ItemType Directory $tmp | Out-Null
@@ -21,12 +23,18 @@ try {
   if ($expected -ne $actual) { throw 'The download does not match its checksum: nothing was installed.' }
   Expand-Archive "$tmp\$asset" -DestinationPath "$tmp\out"
   New-Item -ItemType Directory -Force $dir | Out-Null
-  # Windows does not replace a program that runs: the daemon of an earlier install stops first.
+  foreach ($file in $files) {
+    if (-not (Test-Path "$tmp\out\$file")) { throw "The release has no ${file}: nothing was installed." }
+  }
+  # Windows does not replace a program that runs: the daemon of an earlier install stops first, and the approval window with it.
   if (Test-Path "$dir\opentg.exe") {
     try { & "$dir\opentg.exe" daemon stop *> $null } catch {}
-    Get-Process opentg -ErrorAction SilentlyContinue | Where-Object Path -eq "$dir\opentg.exe" | Wait-Process -Timeout 10
   }
-  Move-Item -Force "$tmp\out\*" $dir
+  $paths = $files | ForEach-Object { Join-Path $dir $_ }
+  $running = { Get-Process opentg, opentg-window -ErrorAction SilentlyContinue | Where-Object { $_.Path -in $paths } }
+  & $running | Wait-Process -Timeout 10 -ErrorAction SilentlyContinue
+  if (& $running) { throw "opentg is still running from ${dir}: close it and run the installer again. Nothing was replaced." }
+  foreach ($file in $files) { Move-Item -Force "$tmp\out\$file" "$dir\$file" }
 } finally {
   Remove-Item -Recurse -Force $tmp
 }

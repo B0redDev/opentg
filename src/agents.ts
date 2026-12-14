@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { z } from 'zod'
@@ -10,6 +10,8 @@ import { commandOf, toolList } from './tools.ts'
 export const GATED = toolList.filter(([, tool]) => tool.write && !tool.unprompted).map(([name]) => commandOf(name))
 
 export interface Agent {
+  /** What `--agents` calls it. */
+  id: string
   name: string
   found(): boolean
   /** Makes the agent ask before every gated command, and teaches it the CLI. */
@@ -25,52 +27,99 @@ interface Shipped {
 
 const stale = ({ path, content }: Shipped) => !existsSync(path) || readFileSync(path, 'utf8') !== content
 
-function place(files: Shipped[]): void {
-  for (const file of files.filter(stale)) {
-    mkdirSync(dirname(file.path), { recursive: true })
-    writeFileSync(file.path, file.content)
-  }
+const backup = (path: string) => `${path}.${Date.now()}.bak`
+
+/** Writes a file the user may have edited, keeping what was there beside it. */
+function put(path: string, content: string): void {
+  mkdirSync(dirname(path), { recursive: true })
+  if (existsSync(path)) copyFileSync(path, backup(path))
+  writeFileSync(path, content)
 }
 
-const OmpPatterns = z.object({ value: z.array(z.looseObject({ match: z.string() })) })
+function place(files: Shipped[]): void {
+  for (const file of files.filter(stale)) put(file.path, file.content)
+}
 
-function omp(home: string): Agent {
+/** `omp config …`, which prints what it was asked and fails with its own message. */
+export type OmpConfig = (...args: string[]) => Promise<string>
+
+const ompConfig: OmpConfig = async (...args) => {
+  const proc = Bun.spawn(['omp', 'config', ...args], { stdout: 'pipe', stderr: 'pipe' })
+  const [out, err, code] = await Promise.all([
+    new Response(proc.stdout).text(),
+    new Response(proc.stderr).text(),
+    proc.exited,
+  ])
+  if (code !== 0) throw new Error(`omp config ${args[0]}: ${err.trim() || out.trim()}`)
+  return out
+}
+
+// Entries scoped to a folder (`{ path, patterns }`) have no `match`: they are kept as they are.
+const OmpPatterns = z.object({
+  value: z.array(z.looseObject({ match: z.string().optional(), approval: z.string().optional() })),
+})
+
+/** omp's own matching: `*` is the only wildcard, the whole command must match, and runs of spaces count as one. */
+function globMatches(glob: string, command: string): boolean {
+  const parts = glob.trim().replace(/\s+/g, ' ').split('*')
+  return new RegExp(`^${parts.map(part => part.replace(/[.+?^${}()|[\]\\]/g, '\\$&')).join('.*')}$`).test(command)
+}
+
+function omp(home: string, config: OmpConfig): Agent {
   const files = [
     { path: join(home, '.omp/agent/extensions/opentg-approval.ts'), content: ompApproval },
     { path: join(home, '.agents/skills/opentg/SKILL.md'), content: skill },
   ]
-  const config = async (...args: string[]) => {
-    const proc = Bun.spawn(['omp', 'config', ...args], { stdout: 'pipe', stderr: 'pipe' })
-    const [out, err, code] = await Promise.all([
-      new Response(proc.stdout).text(),
-      new Response(proc.stderr).text(),
-      proc.exited,
-    ])
-    if (code !== 0) throw new Error(`omp config ${args[0]}: ${err.trim() || out.trim()}`)
-    return out
-  }
+  const wanted = GATED.map(verb => `*opentg ${verb}*`)
+  type Rule = { match?: string; approval?: string }
+  const ours = (rule: Rule) => rule.approval === 'prompt' && rule.match !== undefined && wanted.includes(rule.match)
+  // Any rule that can match an opentg write, not only one written like ours (`opentg send --chat-id 42 *`, `*`).
+  const touches = (rule: Rule) =>
+    rule.match !== undefined &&
+    (rule.match.includes('opentg') || GATED.some(verb => globMatches(rule.match ?? '', `opentg ${verb} --chat-id 1`)))
   const rules = async () => {
     const current = OmpPatterns.parse(JSON.parse(await config('get', 'bash.patterns', '--json'))).value
-    const wanted = GATED.map(verb => `*opentg ${verb}*`)
-    return { current, absent: wanted.filter(match => !current.some(rule => rule.match === match)) }
+    const absent = wanted.filter(match => !current.some(rule => rule.match === match && rule.approval !== 'allow'))
+    // The first rule that matches a command decides: an allow rule ahead of ours lets the command through unasked.
+    const firstOurs = current.findIndex(ours)
+    const shadowed = current.filter(
+      (rule, index) => rule.approval === 'allow' && touches(rule) && (firstOurs === -1 || index < firstOurs),
+    )
+    return { absent, shadowed }
   }
   return {
+    id: 'omp',
     name: 'omp',
     found: () => Bun.which('omp') !== null,
     async install() {
       place(files)
-      const { current, absent } = await rules()
-      if (!absent.length) return
-      const next = [...absent.map(match => ({ match, approval: 'prompt' })), ...current]
+      const { absent, shadowed } = await rules()
+      if (!absent.length && !shadowed.length) return
+      // `get` merges the rules of the folder it runs in: rewrite only the user's own (global) ones.
+      const listed = z.record(z.string(), z.unknown()).parse(JSON.parse(await config('list', '--scope', 'global', '--json')))
+      const global = listed['bash.patterns'] === undefined ? [] : OmpPatterns.parse(listed['bash.patterns']).value
+      // A rule of the user's that denies an opentg write is stricter than ours: it stays in front.
+      const denied = global.filter(rule => rule.approval === 'deny' && touches(rule))
+      const prompts = wanted.filter(match => !denied.some(rule => rule.match === match)).map(match => ({ match, approval: 'prompt' }))
+      const next = [...denied, ...prompts, ...global.filter(rule => !ours(rule) && !denied.includes(rule))]
+      const dir = (await config('path')).trim()
+      // omp reads config.yml, or config.yaml when there is no .yml.
+      const settings = [join(dir, 'config.yml'), join(dir, 'config.yaml')].find(path => existsSync(path))
+      if (settings) copyFileSync(settings, backup(settings))
       await config('set', 'bash.patterns', JSON.stringify(next))
     },
     async missing() {
-      const { absent } = await rules()
-      return [...files.filter(stale).map(file => file.path), ...(absent.length ? ['approval rules in bash.patterns'] : [])]
+      const { absent, shadowed } = await rules()
+      return [
+        ...files.filter(stale).map(file => file.path),
+        ...(absent.length ? ['approval rules in bash.patterns'] : []),
+        ...(shadowed.length ? ['an allow rule in bash.patterns comes before them'] : []),
+      ]
     },
   }
 }
 
+// Claude Code and Codex rank ask (prompt) over allow whatever the order, so only omp needs a shadowing check.
 const ClaudeSettings = z.looseObject({
   permissions: z.looseObject({ ask: z.array(z.string()).default([]) }).default({ ask: [] }),
 })
@@ -84,6 +133,7 @@ function claude(home: string): Agent {
     return { current, absent: wanted.filter(rule => !current.permissions.ask.includes(rule)) }
   }
   return {
+    id: 'claude',
     name: 'Claude Code',
     found: () => Bun.which('claude') !== null,
     async install() {
@@ -91,8 +141,7 @@ function claude(home: string): Agent {
       const { current, absent } = read()
       if (!absent.length) return
       current.permissions.ask.push(...absent)
-      mkdirSync(dirname(settings), { recursive: true })
-      writeFileSync(settings, `${JSON.stringify(current, null, 2)}\n`)
+      put(settings, `${JSON.stringify(current, null, 2)}\n`)
     },
     async missing() {
       const { absent } = read()
@@ -110,15 +159,15 @@ function codex(home: string): Agent {
     return { current, absent: wanted.filter(rule => !current.includes(rule)) }
   }
   return {
+    id: 'codex',
     name: 'Codex',
     found: () => Bun.which('codex') !== null,
     async install() {
       place(files)
       const { current, absent } = read()
       if (!absent.length) return
-      mkdirSync(dirname(rules), { recursive: true })
       const separator = current && !current.endsWith('\n') ? '\n' : ''
-      writeFileSync(rules, `${current}${separator}${absent.join('\n')}\n`)
+      put(rules, `${current}${separator}${absent.join('\n')}\n`)
     },
     async missing() {
       const { absent } = read()
@@ -127,6 +176,15 @@ function codex(home: string): Agent {
   }
 }
 
-export function agents(home = homedir()): Agent[] {
-  return [omp(home), claude(home), codex(home)]
+export function agents(home = homedir(), config: OmpConfig = ompConfig): Agent[] {
+  return [omp(home, config), claude(home), codex(home)]
+}
+
+/** The agents a `--agents` list names: exact ids, or `none` alone. */
+export function named(list: string, all = agents()): Agent[] {
+  const ids = list.split(',').map(id => id.trim().toLowerCase())
+  const unknown = ids.filter(id => id !== 'none' && !all.some(agent => agent.id === id))
+  if (unknown.length || (ids.includes('none') && ids.length > 1))
+    throw new Error(`--agents takes ${all.map(agent => agent.id).join(', ')}, or none alone; not "${list}".`)
+  return all.filter(agent => ids.includes(agent.id))
 }

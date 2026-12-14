@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 import pkg from '../package.json'
-import { help, parse } from './args.ts'
+import { help, parse, wantsHelp } from './args.ts'
 import { serve } from './daemon.ts'
 import { mcp } from './mcp.ts'
 import { call } from './rpc.ts'
@@ -16,7 +16,8 @@ const USAGE = `opentg ${pkg.version}: your own Telegram account from the command
 Setup
   opentg setup         first run: where to keep the session, login, your agents, checks.
                        Run it again with a flag to change one thing:
-                         --store keychain|1password|file   --writes dialog|agent|draft|readonly
+                         --store keychain|1password|file (the session moves along)
+                         --writes dialog|agent|draft|readonly
                          --window slip|chat|corner (how the approval window looks)
                          --agents omp,claude,codex|none    --phone (log in without a QR code)
   opentg doctor        check that everything is in place, and say how to fix what is not
@@ -36,7 +37,7 @@ Every command takes its arguments as flags: \`opentg send --help\`. \`--text -\`
 
 async function run(name: string, tool: Tool): Promise<void> {
   const argv = process.argv.slice(3)
-  if (argv.includes('--help') || argv.includes('-h')) {
+  if (wantsHelp(tool, argv)) {
     console.log(help(commandOf(name), tool))
     return
   }
@@ -55,7 +56,7 @@ const commands: Record<string, (() => Promise<void>) | undefined> = {
   'auth logout': logout,
   'auth status': async () => console.log(await call('status', {}, false)),
   'daemon stop': async () => console.log(await call('stop', {}, false)),
-  daemon: () => serve(connect()),
+  daemon: () => serve(connect),
   '--version': async () => console.log(pkg.version),
   ...Object.fromEntries(toolList.map(([name, tool]) => [commandOf(name), () => run(name, tool)])),
 }

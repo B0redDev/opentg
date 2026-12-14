@@ -1,6 +1,6 @@
-import { existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { z } from 'zod'
-import { CONFIG, makeHome } from './paths.ts'
+import { CONFIG, writePrivate } from './paths.ts'
 
 const StoreConfig = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('keychain') }),
@@ -45,6 +45,5 @@ export function legacyWrites(): 'draft' | 'readonly' | undefined {
 }
 
 export function saveConfig(config: Config): void {
-  makeHome()
-  writeFileSync(CONFIG, `${JSON.stringify(config, null, 2)}\n`)
+  writePrivate(CONFIG, `${JSON.stringify(config, null, 2)}\n`)
 }

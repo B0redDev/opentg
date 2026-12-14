@@ -4,7 +4,7 @@ on:
   push:
     tags: ['v*']
 
-# Only the release job writes: the window job builds third-party crates and gets no token that can.
+# Only publish writes, and it runs no dependency code: it uploads what the other jobs built, after checking it.
 permissions:
   contents: read
 
@@ -21,34 +21,35 @@ jobs:
           - { target: windows-x64, runner: windows-latest, rust: x86_64-pc-windows-msvc, exe: .exe }
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           persist-credentials: false
       - if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libgtk-4-dev
       - run: rustup target add ${{ matrix.rust }}
       - run: cargo build --locked --release --manifest-path window/Cargo.toml --target ${{ matrix.rust }}
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: opentg-window-${{ matrix.target }}
           path: window/target/${{ matrix.rust }}/release/opentg-window${{ matrix.exe }}
           if-no-files-found: error
 
-  release:
+  build:
     needs: window
-    permissions:
-      contents: write
     # macOS, so that the darwin binaries come out signed; the Linux and Windows ones cross-compile from here.
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v5
-      - uses: oven-sh/setup-bun@v2
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: 1.4.5
       - run: bun install --frozen-lockfile
       - run: bun run check
       - run: bun test
-      - uses: actions/download-artifact@v4
+      # The action checks each artifact's digest against the one recorded when the window job uploaded it.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: opentg-window-*
           path: window-builds
@@ -56,6 +57,8 @@ jobs:
         run: |
           version="${GITHUB_REF_NAME#v}"
           test "$version" = "$(jq -r .version package.json)"
+          test "$version" = "$(jq -r .version window/nsh.json)"
+          grep -qx "version = \"$version\"" window/Cargo.toml
           mkdir dist
           for target in darwin-arm64 darwin-x64 linux-x64 linux-arm64; do
             mkdir -p "build/$target"
@@ -67,21 +70,49 @@ jobs:
           bun build --compile --minify --target bun-windows-x64 --define "OPENTG_BUILD=\"$version\"" src/cli.ts --outfile build/windows-x64/opentg.exe
           cp window-builds/opentg-window-windows-x64/opentg-window.exe build/windows-x64/
           (cd build/windows-x64 && zip -q ../../dist/opentg-windows-x64.zip opentg.exe opentg-window.exe)
-          (cd dist && shasum -a 256 *.tar.gz *.zip > checksums.txt)
+          (cd dist && shasum -a 256 -- *.tar.gz *.zip > checksums.txt)
           ./build/darwin-arm64/opentg --version
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: opentg-dist
+          path: dist
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      # The token stays in the checkout: the formula is pushed to main from here.
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          ref: main
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: opentg-dist
+          path: dist
+      - name: Verify the build
+        working-directory: dist
+        run: |
+          sha256sum -c checksums.txt
+          for f in *; do
+            test "$f" = checksums.txt || grep -q " $f\$" checksums.txt || { echo "$f is not in checksums.txt" >&2; exit 1; }
+          done
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
         # A tag like v0.3.0-rc.1 is a prerelease: the installers take only the latest release, and Homebrew keeps its formula.
-        run: gh release create "$GITHUB_REF_NAME" dist/* --generate-notes ${{ contains(github.ref_name, '-') && '--prerelease' || '' }}
+        run: gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --generate-notes ${{ contains(github.ref_name, '-') && '--prerelease' || '' }}
       - name: Update the Homebrew formula
         if: ${{ !contains(github.ref_name, '-') }}
         run: |
           version="${GITHUB_REF_NAME#v}"
           sum() { grep " opentg-$1.tar.gz\$" dist/checksums.txt | cut -d' ' -f1; }
           url="https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}"
-          git fetch origin main
-          git checkout -B main origin/main
+          # main may have moved while the release was built and published: commit on top of the newest.
+          git fetch -q origin main
+          git reset -q --hard origin/main
           mkdir -p Formula
           cat > Formula/opentg.rb <<EOF
           class Opentg < Formula

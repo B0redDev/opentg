@@ -1,0 +1,15 @@
+{
+  "layout": "chat",
+  "title": "React 👍 in Sports Desk?",
+  "action": "React",
+  "danger": false,
+  "chat": { "name": "Sports Desk", "detail": "group" },
+  "before": [],
+  "subject": [
+    { "out": false, "from": "Mario Rossi", "text": "Kick-off moved to 20:45.", "at": "2025-11-30 18:20" }
+  ],
+  "text": "",
+  "files": [],
+  "notes": [],
+  "seconds": 120
+}
