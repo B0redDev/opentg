@@ -1,4 +1,4 @@
-import { chmodSync, mkdirSync, rmSync, statSync } from 'node:fs'
+import { chmodSync, mkdirSync, renameSync, rmSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { z } from 'zod'
 import { calls } from './approval.ts'
@@ -16,7 +16,8 @@ const SENDING = 10_000
 const DRAIN = 15_000
 const LOCK = join(HOME, 'daemon.lock')
 const LOCK_STALE = 30_000
-
+/** Tool calls still running, answered or not. */
+const working = new Set<Promise<unknown>>()
 const Request = z.object({ tool: z.string(), args: z.unknown() })
 const Stop = z.object({ build: z.string().optional() })
 
@@ -66,8 +67,10 @@ export function listen(socket: string, ready: Promise<Handlers>, stamp: string, 
         const limit = AbortSignal.timeout(limitOf(tool))
         running++
         const work = calls.run(limit, () => dispatch(tool, args))
+        working.add(work)
         const done = () => {
           running--
+          working.delete(work)
         }
         work.then(done, done)
         return Response.json({ ok: await within(work, limit) })
@@ -88,10 +91,15 @@ async function exclusive<T>(work: () => Promise<T>): Promise<T> {
       break
     } catch (error) {
       if (!(error instanceof Error && 'code' in error && error.code === 'EEXIST')) throw error
-      // shortcut: two starts that both find a lock left by a crash can both clear it, an even rarer race.
+      // A rename succeeds for one start only: two that both find a lock left by a crash cannot both clear it.
       const taken = statSync(LOCK, { throwIfNoEntry: false })
-      if (taken && Date.now() - taken.mtimeMs > LOCK_STALE) rmSync(LOCK, { recursive: true, force: true })
-      else await Bun.sleep(50)
+      if (taken && Date.now() - taken.mtimeMs > LOCK_STALE) {
+        const stale = `${LOCK}.${process.pid}.stale`
+        try {
+          renameSync(LOCK, stale)
+          rmSync(stale, { recursive: true, force: true })
+        } catch {}
+      } else await Bun.sleep(50)
     }
   }
   try {
@@ -123,9 +131,10 @@ export async function serve(ready: Promise<Handlers> | (() => Promise<Handlers>)
     process.exit(0)
   }
 
-  // Stop listening at once, so no new call lands on a dying daemon, but let the calls in flight finish, for a while.
+  // Stop listening at once, so no new call lands on a dying daemon, but let the work in flight finish, for a while:
+  // a call the daemon already gave up on may still be running.
   void exit.promise.then(async code => {
-    await Promise.race([server.stop(), Bun.sleep(DRAIN)])
+    await Promise.race([Promise.all([server.stop(), Promise.allSettled(working)]), Bun.sleep(DRAIN)])
     process.exit(code)
   })
 }

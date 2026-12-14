@@ -44,11 +44,14 @@ export function help(command: string, tool: Tool): string {
  * or a text that is `--help`. Otherwise parseArgs takes the flag for one with no value.
  */
 function joinValues(flags: Flag[], argv: string[]): string[] {
-  const valued = new Set(flags.filter(flag => flag.type !== 'boolean').map(flag => `--${flag.name}`))
+  const named = (type: (flag: Flag) => boolean) => new Set(flags.filter(type).map(flag => `--${flag.name}`))
+  const valued = named(flag => flag.type !== 'boolean')
+  const texts = named(flag => flag.type === 'string')
   const args: string[] = []
   for (const arg of argv) {
     const flag = args.at(-1)
-    if (/^(-\d+|--help|-h)$/.test(arg) && flag !== undefined && valued.has(flag)) args[args.length - 1] = `${flag}=${arg}`
+    const value = flag !== undefined && (/^-\d+$/.test(arg) ? valued.has(flag) : /^(--help|-h)$/.test(arg) && texts.has(flag))
+    if (value) args[args.length - 1] = `${flag}=${arg}`
     else args.push(arg)
   }
   return args

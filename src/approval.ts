@@ -118,6 +118,7 @@ export const native =
 
     let said = ''
     let flood = false
+    let ended = false
     const line = Promise.withResolvers<void>()
     const eof = (async () => {
       const decoder = new TextDecoder()
@@ -126,9 +127,11 @@ export const native =
         if (said.includes('\n')) line.resolve()
         if (said.length > ANSWER) {
           flood = true
-          break
+          return
         }
       }
+      said += decoder.decode()
+      ended = true
     })()
       .catch(() => {})
       .finally(() => line.resolve())
@@ -142,7 +145,8 @@ export const native =
       if (first === 'approve') {
         if (code !== 0) return false
         await within(eof, grace)
-        return !flood && said.trim() === 'approve'
+        // Only the whole of what it said, read to its end: a broken or open pipe is a no.
+        return ended && !flood && said.trim() === 'approve'
       }
       return code === 127 ? undefined : false
     }

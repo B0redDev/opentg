@@ -110,6 +110,9 @@ jobs:
           version="${GITHUB_REF_NAME#v}"
           sum() { grep " opentg-$1.tar.gz\$" dist/checksums.txt | cut -d' ' -f1; }
           url="https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}"
+          # main may have moved while the release was built and published: commit on top of the newest.
+          git fetch -q origin main
+          git reset -q --hard origin/main
           mkdir -p Formula
           cat > Formula/opentg.rb <<EOF
           class Opentg < Formula

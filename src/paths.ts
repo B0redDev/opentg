@@ -51,6 +51,8 @@ let kept = false
 
 /** Makes HOME, for this user alone: mode 700, and on Windows, which has no modes, an access list of that one user. */
 export function makeHome(): void {
+  // A folder made anew (after a reset) inherits its parent's list: the earlier check was for another folder.
+  if (!existsSync(HOME)) kept = false
   mkdirSync(HOME, { recursive: true, mode: 0o700 })
   if (!WINDOWS) {
     // The mode above is for a folder it makes: one that was there before keeps the one it had.
@@ -100,7 +102,8 @@ export function build(): string {
   add(CONFIG)
   if (typeof OPENTG_BUILD === 'string') return `${OPENTG_BUILD}:${hash.digest('hex')}`
   // The content, not the modification time: a file put back as it was, or copied with its date, still changed.
-  for (const file of readdirSync(import.meta.dir).sort()) add(join(import.meta.dir, file))
+  const files = readdirSync(import.meta.dir, { withFileTypes: true }).filter(entry => entry.isFile())
+  for (const file of files.map(entry => entry.name).sort()) add(join(import.meta.dir, file))
   add(join(import.meta.dir, '../bun.lock'))
   return hash.digest('hex')
 }

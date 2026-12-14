@@ -70,14 +70,22 @@ function omp(home: string, config: OmpConfig): Agent {
     { path: join(home, '.omp/agent/extensions/opentg-approval.ts'), content: ompApproval },
     { path: join(home, '.agents/skills/opentg/SKILL.md'), content: skill },
   ]
+  const wanted = GATED.map(verb => `*opentg ${verb}*`)
+  type Rule = { match?: string; approval?: string }
+  const ours = (rule: Rule) => rule.approval === 'prompt' && rule.match !== undefined && wanted.includes(rule.match)
+  // Any rule that can match an opentg write, not only one written like ours (`opentg send --chat-id 42 *`, `*`).
+  const touches = (rule: Rule) =>
+    rule.match !== undefined &&
+    (rule.match.includes('opentg') || GATED.some(verb => globMatches(rule.match ?? '', `opentg ${verb} --chat-id 1`)))
   const rules = async () => {
     const current = OmpPatterns.parse(JSON.parse(await config('get', 'bash.patterns', '--json'))).value
-    const wanted = GATED.map(verb => `*opentg ${verb}*`)
     const absent = wanted.filter(match => !current.some(rule => rule.match === match && rule.approval !== 'allow'))
     // The first rule that matches a command decides: an allow rule ahead of ours lets the command through unasked.
-    const first = (command: string) => current.find(rule => rule.match !== undefined && globMatches(rule.match, command))
-    const shadowed = GATED.filter(verb => first(`opentg ${verb} --chat-id 1`)?.approval === 'allow')
-    return { current, wanted, absent, shadowed }
+    const firstOurs = current.findIndex(ours)
+    const shadowed = current.filter(
+      (rule, index) => rule.approval === 'allow' && touches(rule) && (firstOurs === -1 || index < firstOurs),
+    )
+    return { absent, shadowed }
   }
   return {
     id: 'omp',
@@ -85,19 +93,19 @@ function omp(home: string, config: OmpConfig): Agent {
     found: () => Bun.which('omp') !== null,
     async install() {
       place(files)
-      const { wanted, absent, shadowed } = await rules()
+      const { absent, shadowed } = await rules()
       if (!absent.length && !shadowed.length) return
       // `get` merges the rules of the folder it runs in: rewrite only the user's own (global) ones.
       const listed = z.record(z.string(), z.unknown()).parse(JSON.parse(await config('list', '--scope', 'global', '--json')))
       const global = listed['bash.patterns'] === undefined ? [] : OmpPatterns.parse(listed['bash.patterns']).value
-      const ours = (rule: { match?: string; approval?: string }) =>
-        rule.approval === 'prompt' && rule.match !== undefined && wanted.includes(rule.match)
-      // A rule of the user's that denies one of these commands is stricter than ours: it stays in front.
-      const denied = global.filter(rule => rule.approval === 'deny' && rule.match !== undefined && wanted.includes(rule.match))
+      // A rule of the user's that denies an opentg write is stricter than ours: it stays in front.
+      const denied = global.filter(rule => rule.approval === 'deny' && touches(rule))
       const prompts = wanted.filter(match => !denied.some(rule => rule.match === match)).map(match => ({ match, approval: 'prompt' }))
       const next = [...denied, ...prompts, ...global.filter(rule => !ours(rule) && !denied.includes(rule))]
-      const settings = join((await config('path')).trim(), 'config.yml')
-      if (existsSync(settings)) copyFileSync(settings, backup(settings))
+      const dir = (await config('path')).trim()
+      // omp reads config.yml, or config.yaml when there is no .yml.
+      const settings = [join(dir, 'config.yml'), join(dir, 'config.yaml')].find(path => existsSync(path))
+      if (settings) copyFileSync(settings, backup(settings))
       await config('set', 'bash.patterns', JSON.stringify(next))
     },
     async missing() {
