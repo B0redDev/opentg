@@ -294,6 +294,13 @@ export function handlers(tg: TelegramClient, me: string, options: Options = {}):
       throw new Error(`No message ${missing.map(id => `#${id}`).join(' ')} in chat ${chatId}. Nothing was done.`)
   }
 
+  const presentScheduled = async (chatId: number, ids: number[]) => {
+    const found = await tg.getScheduledMessages(chatId, ids)
+    const missing = ids.filter((_, index) => !found[index])
+    if (missing.length)
+      throw new Error(`No scheduled message ${missing.map(id => `#${id}`).join(' ')} in chat ${chatId}. Nothing was done.`)
+  }
+
   // What the approval window shows for a write: the words for it and the messages it touches.
   const describe = async (name: ToolName, args: Written, files: Pinned[]): Promise<Approval> => {
     const { chat_id, text = '', emoji } = args
@@ -312,9 +319,16 @@ export function handlers(tg: TelegramClient, me: string, options: Options = {}):
     const answered = [args.reply_to, name === 'telegram_edit' ? args.message_id : undefined].filter(id => id !== undefined)
     const acted = args.message_ids ?? (name === 'telegram_react' && args.message_id ? [args.message_id] : [])
     const ids = [...answered, ...acted]
-    const found = ids.length ? await tg.getMessages(from, ids) : []
+    const found = ids.length
+      ? name === 'telegram_unschedule'
+        ? await tg.getScheduledMessages(chat_id, ids)
+        : await tg.getMessages(from, ids)
+      : []
     const touched = found.map((message, index) => {
-      if (!message) throw new Error(`No message #${ids[index]} in chat ${from}. Nothing was done.`)
+      if (!message)
+        throw new Error(
+          `No ${name === 'telegram_unschedule' ? 'scheduled message' : 'message'} #${ids[index]} in chat ${from}. Nothing was done.`,
+        )
       return [bubble(message)]
     })
     const context = layout === 'chat' && !ids.length && (name === 'telegram_send' || name === 'telegram_mark_read')
@@ -327,6 +341,7 @@ export function handlers(tg: TelegramClient, me: string, options: Options = {}):
       telegram_send: schedule ? [`Schedule for ${who}?`, 'Schedule'] : [`Send to ${who}?`, 'Send'],
       telegram_edit: [`Edit your message in ${who}?`, 'Save'],
       telegram_delete: [`Delete ${count} in ${who}?`, 'Delete'],
+      telegram_unschedule: [`Cancel ${count} scheduled in ${who}?`, 'Cancel them'],
       telegram_forward: [`Forward ${count} to ${who}?`, 'Forward'],
       telegram_react: emoji ? [`React ${emoji} in ${who}?`, 'React'] : [`Remove your reaction in ${who}?`, 'Remove'],
       telegram_mark_read: [`Mark ${who} as read?`, 'Mark as read'],
@@ -348,13 +363,14 @@ export function handlers(tg: TelegramClient, me: string, options: Options = {}):
     }
     if (name === 'telegram_delete')
       notes.push({ icon: 'trash', text: "Removed for everyone in the chat. It can't be undone." })
+    if (name === 'telegram_unschedule') notes.push({ icon: 'trash', text: 'They will not be sent.' })
     if (name === 'telegram_mark_read') notes.push({ icon: 'info', text: 'Whoever wrote sees that you read it' })
 
     return {
       layout,
       title,
       action,
-      danger: name === 'telegram_delete',
+      danger: name === 'telegram_delete' || name === 'telegram_unschedule',
       chat: {
         name: who,
         detail: [peer.username && `@${peer.username}`, kind, `id ${chat_id}`].filter(Boolean).join(' · '),
@@ -415,7 +431,8 @@ export function handlers(tg: TelegramClient, me: string, options: Options = {}):
         release = reserve(messages)
         const chat = await target(args)
         const ids = [...(args.message_ids ?? []), ...(args.message_id === undefined ? [] : [args.message_id])]
-        await present(args.from_chat_id ?? args.chat_id, ids)
+        if (name === 'telegram_unschedule') await presentScheduled(args.chat_id, ids)
+        else await present(args.from_chat_id ?? args.chat_id, ids)
         if (args.reply_to) await present(args.chat_id, [args.reply_to])
         const files: Pinned[] = []
         for (const path of args.files ?? []) files.push(await pin(path))
@@ -625,6 +642,14 @@ export function handlers(tg: TelegramClient, me: string, options: Options = {}):
       return lines.length ? `${UNTRUSTED}${lines.join('\n')}` : 'No messages match.'
     }),
 
+    telegram_scheduled: tool(tools.telegram_scheduled.input, async ({ chat_id }) => {
+      readable(chat_id)
+      const list = (await tg.getAllScheduledMessages(chat_id)).sort((a, b) => a.date.getTime() - b.date.getTime())
+      if (!list.length) return 'Nothing is scheduled in this chat.'
+      const header = `Chat ${chat_id} ${label(await tg.getPeer(chat_id))}: ${list.length} scheduled, by the time they go out.`
+      return `${UNTRUSTED}${header}\n${list.map(m => line(m)).join('\n')}`
+    }),
+
     telegram_wait: tool(tools.telegram_wait.input, async ({ chat_id, after_id, timeout = 60 }) => {
       readable(chat_id)
       const since = after_id ?? (await tg.getHistory(chat_id, { limit: 1 }))[0]?.id ?? 0
@@ -736,6 +761,11 @@ export function handlers(tg: TelegramClient, me: string, options: Options = {}):
     telegram_delete: write('telegram_delete', tools.telegram_delete.input, async (args, chat) => {
       await tg.deleteMessagesById(args.chat_id, args.message_ids, { revoke: true })
       return `Deleted ${args.message_ids.map(id => `#${id}`).join(' ')} in ${chat}.`
+    }),
+
+    telegram_unschedule: write('telegram_unschedule', tools.telegram_unschedule.input, async (args, chat) => {
+      await tg.deleteScheduledMessages(args.chat_id, args.message_ids)
+      return `Cancelled ${args.message_ids.map(id => `#${id}`).join(' ')} in ${chat}: they will not be sent.`
     }),
 
     telegram_forward: write('telegram_forward', tools.telegram_forward.input, async (args, to) => {

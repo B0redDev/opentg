@@ -14,10 +14,11 @@ commands and `opentg <command> --help` for a command's flags.
   `--chat-id`; its second is the label. Group and channel ids are negative.
 - **Writes name the chat twice**: `--chat-id` and `--chat-name`, the label exactly as `opentg chats` printed it
   (`Name (@username)`; the user's own chat is `Saved Messages`). A label that does not match the id is refused.
-- **The user decides every write** (`send`, `edit`, `delete`, `forward`, `react`, `mark-read`): your own permission
-  prompt shows the command, or opentg opens a window with the message, or the write is refused. So run it with the
-  final text, written the way the user writes, and do not ask in chat first. Put one write alone in its shell call. A
-  refusal ("did not approve", "read only", "drafts only") is the user's answer: do not look for another way to send.
+- **The user decides every write** (`send`, `edit`, `delete`, `unschedule`, `forward`, `react`, `mark-read`): your
+  own permission prompt shows the command, or opentg opens a window with the message, or the write is refused. So run
+  it with the final text, written the way the user writes, and do not ask in chat first. Put one write alone in its
+  shell call. A refusal ("did not approve", "read only", "drafts only") is the user's answer: do not look for another
+  way to send.
 - **`opentg draft` needs no approval**: it leaves the text in the chat, unsent, for the user to finish and send.
   `--replace` overwrites the user's own unsent text, and may ask first.
 - **Reading never marks anything as read.** Open only the chats the task needs, and only the days it needs:
@@ -35,6 +36,7 @@ opentg search --query "preventivo" --chat-id 42  # without --chat-id: every chat
 opentg download --chat-id 42 --message-id 7      # prints the local path; read images with the read tool
 opentg transcribe --chat-id 42 --message-id 8    # voice, audio and video messages, transcribed on this Mac
 opentg wait --chat-id 42 --after-id 9 --timeout 120   # returns when an answer arrives
+opentg scheduled --chat-id 42                  # what is scheduled, by the time it goes out
 opentg writes --since 2026-12-11           # what was written as the user, and what was refused
 ```
 

@@ -72,6 +72,11 @@ export const tools = {
       limit: limit(20),
     }),
   },
+  telegram_scheduled: {
+    write: false,
+    description: 'List the messages scheduled in a chat, by the time they go out.',
+    input: z.object({ chat_id }),
+  },
   telegram_wait: {
     write: false,
     description:
@@ -127,6 +132,11 @@ export const tools = {
   telegram_delete: {
     write: true,
     description: 'Delete messages for everyone in the chat.',
+    input: z.object({ ...target, message_ids }),
+  },
+  telegram_unschedule: {
+    write: true,
+    description: 'Cancel scheduled messages before they go out.',
     input: z.object({ ...target, message_ids }),
   },
   telegram_forward: {

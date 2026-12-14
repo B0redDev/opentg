@@ -14,7 +14,7 @@ interface Extensions {
   on(event: 'tool_approval_requested', handler: (event: ApprovalRequest, ctx: Context) => Promise<void>): void
 }
 
-const WRITE_COMMAND = /\bopentg\s+(send|edit|delete|forward|react|mark-read)\b/
+const WRITE_COMMAND = /\bopentg\s+(send|edit|delete|unschedule|forward|react|mark-read)\b/
 
 // omp's own approval prompt cuts a command or a tool's arguments to one row: a long message would be
 // approved on its first line. This asks with the whole text instead, for Telegram writes only.

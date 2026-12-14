@@ -54,6 +54,7 @@ for the `api_id` and `api_hash` you get there.
 | `topics` | The topics of a forum |
 | `messages` | A chat's messages: a date range, around a message, one topic |
 | `search` | Messages by text, in one chat or everywhere |
+| `scheduled` | The messages scheduled in a chat |
 | `wait` | Blocks until someone answers in a chat |
 | `download` | Saves the file of a message |
 | `transcribe` | Turns a voice or video message into text |
@@ -62,7 +63,7 @@ for the `api_id` and `api_hash` you get there.
 | --- | --- |
 | `send` | Text and files, replies, scheduled and silent messages |
 | `draft` | Leaves text as the chat's draft, unsent, for you to finish |
-| `edit`, `delete`, `forward`, `react`, `mark-read` | |
+| `edit`, `delete`, `unschedule`, `forward`, `react`, `mark-read` | |
 
 Every command takes its arguments as flags: `opentg send --help`. `--text -` reads the text from stdin.
 `opentg mcp` serves the same tools to MCP clients.
@@ -126,7 +127,7 @@ Whatever the policy:
 ## Agents
 
 `opentg setup` finds omp, Claude Code and Codex, gives each the opentg skill, and adds the rules that make it ask
-you before `send`, `edit`, `delete`, `forward`, `react` and `mark-read`. Pick them yourself with
+you before `send`, `edit`, `delete`, `unschedule`, `forward`, `react` and `mark-read`. Pick them yourself with
 `--agents omp,claude,codex` or `--agents none`. `opentg doctor` tells you what is wired and what is not.
 
 ## Where the session is kept

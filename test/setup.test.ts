@@ -82,7 +82,7 @@ test('Codex gets one prompt rule per write command after its own rules, once', a
 })
 
 test('every command that sends or changes something is gated, and a draft is not', () => {
-  expect(GATED).toEqual(['send', 'edit', 'delete', 'forward', 'react', 'mark-read'])
+  expect(GATED).toEqual(['send', 'edit', 'delete', 'unschedule', 'forward', 'react', 'mark-read'])
 })
 
 const backups = (dir: string, name: string) =>
