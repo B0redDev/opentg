@@ -99,7 +99,7 @@ function pickWindow(): Config['window'] {
   ])
 }
 
-async function credentials(store: Store): Promise<Pick<Secrets, 'apiId' | 'apiHash'>> {
+async function credentials(store: Store, writes?: WritePolicy): Promise<Pick<Secrets, 'apiId' | 'apiHash'>> {
   const page = 'https://my.telegram.org/apps'
   console.log(
     `\nTelegram wants every client to bring its own app. Opening ${page}:\ncreate one (any title, platform Desktop) and copy its api_id and api_hash here.`,
@@ -109,8 +109,8 @@ async function credentials(store: Store): Promise<Pick<Secrets, 'apiId' | 'apiHa
   const apiHash = ask('api_hash:', true)
   if (!Number.isInteger(apiId) || !/^[0-9a-f]{32}$/.test(apiHash))
     throw new Error('api_id is a number and api_hash is 32 hex characters: copy them again from the page.')
-  // Saved before the login, so a login that fails does not ask for them again.
-  await store.save({ apiId, apiHash, session: '' })
+  // Saved before the login, with the policy, so a login that fails asks for neither again.
+  await store.save({ apiId, apiHash, session: '', writes })
   return { apiId, apiHash }
 }
 
@@ -121,8 +121,10 @@ export async function login(
 ): Promise<void> {
   const saved = await store.read()
   if (saved.session) throw new Error('Already logged in: run `opentg auth logout` first.')
-  const { apiId, apiHash } =
-    saved.apiId && saved.apiHash ? { apiId: saved.apiId, apiHash: saved.apiHash } : await credentials(store)
+  const policy = writes ?? saved.writes
+  const known = saved.apiId && saved.apiHash ? { apiId: saved.apiId, apiHash: saved.apiHash } : undefined
+  const { apiId, apiHash } = known ?? (await credentials(store, policy))
+  if (known && policy !== saved.writes) await store.save({ ...known, session: '', writes: policy })
   const tg = client(apiId, apiHash)
   const twoStep = {
     password: () => ask('Two-step verification password:', true),
@@ -145,7 +147,7 @@ export async function login(
           },
         },
   )
-  await store.save({ apiId, apiHash, session: await tg.exportSession(), writes: writes ?? saved.writes })
+  await store.save({ apiId, apiHash, session: await tg.exportSession(), writes: policy })
   await tg.destroy()
   console.log(`Logged in as ${me.displayName}. The session is in ${store.where}.`)
 }
@@ -218,8 +220,8 @@ export async function setup(argv: string[]): Promise<void> {
   const store: StoreConfig = flags.store || !existing ? await pickStore(flags.store, flags) : existing.store
   const secrets = openStore(store)
   const saved = await secrets.read()
-  // A session saved before the policy moved into the store keeps a stricter policy of its old config, else dialog.
-  const current = saved.writes ?? (saved.session ? (legacyWrites() ?? 'dialog') : undefined)
+  // A store without a policy keeps a stricter one of a config from before 0.3.1; one with a session, else dialog.
+  const current = saved.writes ?? legacyWrites() ?? (saved.session ? 'dialog' : undefined)
   const writes = flags.writes
     ? WritePolicy.parse(flags.writes)
     : (current ?? (process.stdin.isTTY ? pickWrites() : 'dialog'))
