@@ -72,7 +72,7 @@ test('a second write waits for the answer to the first', async () => {
 })
 
 // The fake windows are shell scripts.
-test.skipIf(WINDOWS)('the native window gets the request on its stdin; one that cannot open leaves the question to the page', async () => {
+test.skipIf(WINDOWS)('the native window gets the request on its stdin; only one that cannot start leaves the question to the page', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'opentg-window-'))
   let instead = 0
   const page: Window = () => ({ answer: Promise.resolve(++instead > 0), close() {} })
@@ -85,8 +85,14 @@ test.skipIf(WINDOWS)('the native window gets the request on its stdin; one that 
   const reads = fake('reads', `grep -q '"seconds":120' && echo approve || echo deny`)
   expect(await ask(request, reads, never)).toBe(true)
   expect(await ask(request, fake('denies', 'echo deny'), never)).toBe(false)
+
+  // Killed, crashed or saying more than its answer: a no, and no page that an agent could answer instead.
+  expect(await ask(request, fake('killed', 'kill -9 $$'), never)).toBe(false)
+  expect(await ask(request, fake('fails', 'exit 1'), never)).toBe(false)
+  expect(await ask(request, fake('approves-failing', 'echo approve; exit 1'), never)).toBe(false)
+  expect(await ask(request, fake('chatty', 'echo approve; echo approve'), never)).toBe(false)
   expect(instead).toBe(0)
-  expect(await ask(request, fake('fails', 'exit 1'), never)).toBe(true)
+  expect(await ask(request, fake('cannot-start', 'exit 127'), never)).toBe(true)
   expect(instead).toBe(1)
 
   // Closed when its time is up: a no, and no page after it.

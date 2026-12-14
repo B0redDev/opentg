@@ -3,7 +3,8 @@ import { mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from 'n
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { agents, GATED } from '../src/agents.ts'
-import { HOME, WINDOWS } from '../src/paths.ts'
+import { legacyWrites } from '../src/config.ts'
+import { CONFIG, HOME, WINDOWS } from '../src/paths.ts'
 import { openStore } from '../src/store.ts'
 
 function agent(home: string, name: string) {
@@ -29,8 +30,22 @@ test('the file store gives back what it saved, in a file only the user can read'
       file: [`${user}:(I)(F)`],
     })
   } else expect(statSync(join(HOME, 'secrets.json')).mode & 0o777).toBe(0o600)
-  await store.save({ apiId: 7, apiHash: 'abc', session: '' })
-  expect(await store.read()).toEqual({ apiId: 7, apiHash: 'abc', session: undefined })
+  await store.save({ apiId: 7, apiHash: 'abc', session: '', writes: 'readonly' })
+  expect(await store.read()).toEqual({ apiId: 7, apiHash: 'abc', session: undefined, writes: 'readonly' })
+})
+
+test('a config from before 0.3.1 can only keep a policy stricter than the window', () => {
+  const legacy = (writes: string) => {
+    writeFileSync(CONFIG, JSON.stringify({ store: { kind: 'file' }, writes }))
+    return legacyWrites()
+  }
+  expect(['agent', 'dialog', 'draft', 'readonly', 'nonsense'].map(legacy)).toEqual([
+    undefined,
+    undefined,
+    'draft',
+    'readonly',
+    undefined,
+  ])
 })
 
 test('Claude Code gets its ask rules next to the settings it already has, once', async () => {

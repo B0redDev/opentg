@@ -1,7 +1,11 @@
 import { expect, test } from 'bun:test'
+import { mkdtempSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import type { TelegramClient } from '@mtcute/bun'
 import type { Approval } from '../src/approval.ts'
 import { serve } from '../src/daemon.ts'
+import { WINDOWS } from '../src/paths.ts'
 import { call } from '../src/rpc.ts'
 import { handlers, type Options } from '../src/telegram.ts'
 
@@ -283,6 +287,50 @@ test('the draft and read-only policies refuse to send, whatever the caller asks'
   const readonly = fake({}, { writes: 'readonly' })
   await expect(readonly.run.telegram_draft({ chat_id: 42, chat_name: MARIO, text: 'a draft' })).rejects.toThrow('read only')
   expect(readonly.calls).toEqual([])
+})
+
+test('a write reaches only messages of the chat it names', async () => {
+  const asked: Approval[] = []
+  // mtcute gives null for an id that belongs to another chat.
+  const elsewhere = { getMessages: async (_chat: number, ids: number[]) => ids.map(() => null), deleteMessagesById: async () => {} }
+  const { calls, run } = fake(elsewhere, { writes: 'dialog', ask: async request => asked.push(request) > 0 })
+  await expect(run.telegram_delete({ chat_id: 42, chat_name: MARIO, message_ids: [5] })).rejects.toThrow('No message #5')
+  await expect(run.telegram_react({ chat_id: 42, chat_name: MARIO, message_id: 5, emoji: '👍' })).rejects.toThrow('No message #5')
+  await expect(run.telegram_edit({ chat_id: 42, chat_name: MARIO, message_id: 5, text: 'x' })).rejects.toThrow('No message #5')
+  expect([asked, calls]).toEqual([[], []])
+})
+
+test('the chat with Telegram login codes takes no write, whatever the policy', async () => {
+  const { calls, run } = fake({}, { writes: 'agent' })
+  for (const chat_id of [777000, 42])
+    await expect(
+      run.telegram_forward({ chat_id: 777000, chat_name: MARIO, from_chat_id: chat_id, message_ids: [1] }),
+    ).rejects.toThrow('blocked')
+  await expect(run.telegram_draft({ chat_id: 777000, chat_name: MARIO, text: 'x' })).rejects.toThrow('blocked')
+  expect(calls).toEqual([])
+})
+
+test('replacing a draft the user is writing waits for their yes', async () => {
+  const busy = { getPeerDialogs: async () => [dialog(mario, { draftMessage: { text: 'sto scrivendo' } })] }
+  const { calls, run } = fake(busy, { writes: 'dialog', ask: async () => false })
+  const draft = { chat_id: 42, chat_name: MARIO, text: 'a draft', replace: true }
+  await expect(run.telegram_draft(draft)).rejects.toThrow('did not approve')
+  expect(calls).toEqual([])
+})
+
+// Windows needs a privilege to make the link, and opens no folder as a file.
+test.skipIf(WINDOWS)('a file is shown where it really is, and checked before anyone is asked', async () => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'opentg-files-')))
+  writeFileSync(join(dir, 'report.pdf'), 'x'.repeat(2048))
+  symlinkSync(join(dir, 'report.pdf'), join(dir, 'link.pdf'))
+  const asked: Approval[] = []
+  const { calls, run } = fake({}, { writes: 'dialog', ask: async request => asked.push(request) < 0 })
+  const send = (files: string[]) => run.telegram_send({ chat_id: 42, chat_name: MARIO, files })
+  await expect(send([join(dir, 'link.pdf')])).rejects.toThrow('did not approve')
+  expect(asked.map(request => request.files)).toEqual([[`${join(dir, 'report.pdf')}, 2 KB`]])
+  for (const path of ['report.pdf', join(dir, 'missing.pdf'), dir])
+    await expect(send([path])).rejects.toThrow(path === dir ? 'not a regular file' : 'No file at absolute path')
+  expect([asked.length, calls]).toEqual([1, []])
 })
 
 test('the daemon answers over its socket and passes tool errors on', async () => {
