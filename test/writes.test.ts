@@ -62,6 +62,10 @@ test('a flag that cannot be read says what it takes', () => {
   expect(() => writes(['--since', '2026-02-31'])).toThrow('--since takes a day like 2026-12-24')
 })
 
+test('--help and -h list the filters instead of failing', () => {
+  for (const flag of ['--help', '-h']) expect(writes([flag])).toContain('--limit <integer>')
+})
+
 test('no log yet says so', () => {
   rmSync(WRITES, { force: true })
   expect(writes([])).toBe('Nothing has been written yet.')

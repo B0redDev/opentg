@@ -37,6 +37,15 @@ function entry(line: string): Entry | undefined {
   return found && !Number.isNaN(at.getTime()) ? { ...found, at } : undefined
 }
 
+const HELP = `opentg writes: what was written as you, newest last.
+
+Usage: opentg writes [flags]
+
+  --since <YYYY-MM-DD>  only from that local day on
+  --status <status>  only ${STATUSES.join(', ')}
+  --chat-id <integer>  only that chat
+  --limit <integer>  the newest N writes, 1 to 1000; default 50`
+
 /** The log of what was written as the user, oldest first: what was tried, sent, denied or failed. */
 export function writes(argv: string[]): string {
   // parseArgs takes a negative id (a group's) after --chat-id for another flag.
@@ -46,8 +55,15 @@ export function writes(argv: string[]): string {
   )
   const { values } = parseArgs({
     args: joined,
-    options: { since: { type: 'string' }, status: { type: 'string' }, 'chat-id': { type: 'string' }, limit: { type: 'string' } },
+    options: {
+      since: { type: 'string' },
+      status: { type: 'string' },
+      'chat-id': { type: 'string' },
+      limit: { type: 'string' },
+      help: { type: 'boolean', short: 'h' },
+    },
   })
+  if (values.help) return HELP
   const since = values.since
   if (since !== undefined && (!/^\d{4}-\d{2}-\d{2}$/.test(since) || day(since).toLocaleString('sv').slice(0, 10) !== since))
     throw new Error('--since takes a day like 2026-12-24')
