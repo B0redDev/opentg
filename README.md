@@ -89,7 +89,7 @@ The window comes in three layouts, `opentg setup --window slip|chat|corner`:
 - **slip**: who gets the message in the title and the whole text under it. `esc` denies, `⌘↵` approves.
 - **chat**: the message in its chat, after the last ones there.
 - **corner**: a small card at the top right of the screen that leaves the keyboard where it is; you hold its button
-  down, and let go when it is full, to approve.
+  down until it is full to approve.
 
 <img src="docs/layouts.webp" alt="Three approval windows: a deletion in the slip layout, a scheduled message with files and a reply in the chat layout" width="820">
 

@@ -722,8 +722,8 @@ fn corner(asking: Asking) -> View {
     view().p(px(14.0)).child(header).child(more).child(footer)
 }
 
-/// The corner's approve button: it fills while it is held down, and letting go of it full is the approval.
-/// A release it never hears of approves nothing: the next press starts from empty.
+/// The corner's approve button: it fills while it is held down and approves once full; letting go
+/// before that empties it again.
 fn hold(asking: Asking) -> View {
     let filled = signal(0.0_f32);
     let held = signal(false);
@@ -747,20 +747,17 @@ fn hold(asking: Asking) -> View {
                 };
                 let next = (filled.get_untracked() + step).clamp(0.0, 1.0);
                 filled.set(next);
-                if holding && next == 1.0 || !holding && next == 0.0 {
+                if holding && next == 1.0 {
+                    asking.decide(true);
+                    break;
+                }
+                if !holding && next == 0.0 {
                     break;
                 }
             }
         });
     };
-    let words = move || {
-        let verb = if filled.get() == 1.0 {
-            "Release"
-        } else {
-            "Hold"
-        };
-        format!("{verb} to {}", request().action.to_lowercase())
-    };
+    let words = move || format!("Hold to {}", request().action.to_lowercase());
     // The same label in the colour that reads on the fill, shown only where the fill has reached:
     // its dithered edge is centred an eighth of the button behind its leading pixel.
     let over = view()
@@ -800,11 +797,6 @@ fn hold(asking: Asking) -> View {
         .on_press_up(move || {
             held.set(false);
             run();
-        })
-        .on_press(move || {
-            if filled.get_untracked() == 1.0 {
-                asking.decide(true);
-            }
         })
         .child(progress(go, move || filled.get()))
         .child(label(words()))

@@ -41,7 +41,7 @@ has checked yet.
 - Written, the whole window: the three layouts with their icons, avatars and dithers; times shown without the date
   when they are today's; Escape, Cmd+Enter (Ctrl+Enter off macOS) and nothing approving in the first 400 ms; the
   chat layout marking the write approved for 180 ms before it goes; the corner's hold button (650 ms to fill, 180 ms
-  to empty, approving only on a release when full); the corner at the top right of the primary display, 16 px in;
+  to empty, approving as soon as it is full, without waiting for the release); the corner at the top right of the primary display, 16 px in;
   the height following the content up to 640, the chat scrolled to its newest message.
 - Written, the daemon side (plan step 3): `ask(request, window, expired)` takes a `Window`, `native(path)` or
   `page(open)`; by default the native one when `opentg-window` is next to the executable or on PATH, the page
