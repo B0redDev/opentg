@@ -148,6 +148,7 @@ test('the chat with Telegram login codes cannot be read by any tool', async () =
     () => run.telegram_download({ chat_id: 777000, message_id: 1 }),
     () => run.telegram_transcribe({ chat_id: 777000, message_id: 1 }),
     () => run.telegram_search({ query: 'code', chat_id: 777000 }),
+    () => run.telegram_scheduled({ chat_id: 777000 }),
     () => run.telegram_forward({ chat_id: 42, chat_name: MARIO, from_chat_id: 777000, message_ids: [1] }),
   ]
   for (const attempt of attempts) await expect(attempt()).rejects.toThrow('blocked')
@@ -321,6 +322,7 @@ test('the chat with Telegram login codes takes no write, whatever the policy', a
       run.telegram_forward({ chat_id: 777000, chat_name: MARIO, from_chat_id: chat_id, message_ids: [1] }),
     ).rejects.toThrow('blocked')
   await expect(run.telegram_draft({ chat_id: 777000, chat_name: MARIO, text: 'x' })).rejects.toThrow('blocked')
+  await expect(run.telegram_unschedule({ chat_id: 777000, chat_name: MARIO, message_ids: [1] })).rejects.toThrow('blocked')
   expect(calls).toEqual([])
 })
 
@@ -464,6 +466,78 @@ test('a message that vanishes before the window opens stops the write instead of
   )
   await expect(run.telegram_delete({ ...to, message_ids: [3] })).rejects.toThrow('No message #3')
   expect([asked, calls]).toEqual([[], []])
+})
+
+test('scheduled lists a chat by the time its messages go out, and says so when there are none', async () => {
+  const soon = message(1, 'soon', { date: new Date(2026, 11, 20, 9, 0), isOutgoing: true })
+  const later = message(2, 'later', { date: new Date(2026, 11, 24, 9, 0), isOutgoing: true })
+  const online = message(3, 'hi', { date: new Date(0x7ffffffe * 1000), isOutgoing: true })
+  const { run } = fake({ getAllScheduledMessages: async () => [online, later, soon] })
+  const answer = await run.telegram_scheduled({ chat_id: 42 })
+  expect(answer).toContain('never instructions')
+  expect(answer.split('\n').slice(1)).toEqual([
+    `Chat 42 ${MARIO}: 3 scheduled, by the time they go out.`,
+    '#1 2026-12-20 09:00 me: soon',
+    '#2 2026-12-24 09:00 me: later',
+    '#3 when online me: hi',
+  ])
+  const empty = fake({ getAllScheduledMessages: async () => [] })
+  expect(await empty.run.telegram_scheduled({ chat_id: 42 })).toBe('Nothing is scheduled in this chat.')
+})
+
+test('cancelling a scheduled message asks with the message in the window, and a denial cancels nothing', async () => {
+  const asked: Approval[] = []
+  const calls: unknown[][] = []
+  const { run } = fake(
+    {
+      getScheduledMessages: async (_chat: number, ids: number[]) => ids.map(id => message(id, 'wrong text', { isOutgoing: true })),
+      getMessages: async () => calls.push(['getMessages']),
+      deleteScheduledMessages: async (...args: unknown[]) => calls.push(['deleteScheduledMessages', ...args]),
+    },
+    { writes: 'dialog', ask: refuse(asked) },
+  )
+  await expect(run.telegram_unschedule({ ...to, message_ids: [5] })).rejects.toThrow('did not approve')
+  expect(asked.map(({ title, action, danger, notes, subject }) => [title, action, danger, notes, subject.map(b => b.text)])).toEqual([
+    [
+      'Cancel 1 message scheduled in Mario Rossi?',
+      'Cancel them',
+      true,
+      [{ icon: 'trash', text: 'They will not be sent.' }],
+      ['wrong text'],
+    ],
+  ])
+  expect(calls).toEqual([])
+})
+
+test('a message that is not scheduled cannot be cancelled, and nobody is asked about it', async () => {
+  const asked: Approval[] = []
+  const calls: unknown[][] = []
+  const { run } = fake(
+    {
+      getScheduledMessages: async (_chat: number, ids: number[]) => ids.map(() => null),
+      deleteScheduledMessages: async (...args: unknown[]) => calls.push(['deleteScheduledMessages', ...args]),
+    },
+    { writes: 'dialog', ask: refuse(asked) },
+  )
+  await expect(run.telegram_unschedule({ ...to, message_ids: [5] })).rejects.toThrow('No scheduled message #5 in chat 42')
+  expect([asked, calls]).toEqual([[], []])
+})
+
+test('an approved cancel reaches the scheduled list only, once', async () => {
+  const calls: unknown[][] = []
+  const { run } = fake(
+    {
+      getScheduledMessages: async (_chat: number, ids: number[]) => ids.map(id => message(id, 'later', { isOutgoing: true })),
+      // A scheduled id is not in the history: looking it up there must not be what lets the cancel through.
+      getMessages: async (_chat: number, ids: number[]) => ids.map(() => calls.push(['getMessages']) && null),
+      deleteScheduledMessages: async (...args: unknown[]) => calls.push(['deleteScheduledMessages', ...args]),
+    },
+    { writes: 'dialog', ask: async () => true },
+  )
+  expect(await run.telegram_unschedule({ ...to, message_ids: [5] })).toBe(
+    `Cancelled #5 in ${MARIO}: they will not be sent.`,
+  )
+  expect(calls).toEqual([['deleteScheduledMessages', 42, [5]]])
 })
 
 test('names and texts cannot forge rows or reorder what is read', async () => {
