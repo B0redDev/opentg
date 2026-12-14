@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { homedir, userInfo } from 'node:os'
 import { join } from 'node:path'
 
@@ -92,6 +92,13 @@ export const OPEN = process.platform === 'darwin' ? ['open'] : WINDOWS ? ['explo
 
 /** How to start this same program again: a release is one binary, a checkout is bun plus the entry file. */
 export const SELF = /^(\/\$bunfs\/|B:[\\/]~BUN[\\/])/.test(Bun.main) ? [process.execPath] : [process.execPath, Bun.main]
+
+/** How an MCP client starts this program: absolute, through the link on PATH when it is this same binary. */
+export function launcher(): string[] {
+  if (SELF.length > 1) return SELF
+  const linked = Bun.which('opentg')
+  return linked && realpathSync(linked) === realpathSync(process.execPath) ? [linked] : SELF
+}
 
 /** Changes whenever the code or the config does: a daemon started before the change runs a stale one. */
 export function build(): string {

@@ -34,7 +34,7 @@ const BURST_MS = 2000
 // An update can be missed (a reconnect, a chat another wait just closed): a wait looks again this often.
 const RECHECK_MS = 20_000
 
-export type Run = (raw: unknown) => Promise<string>
+export type Run = (raw: unknown, via?: 'mcp') => Promise<string>
 export type Handlers = Record<ToolName | 'status' | 'logout' | 'policy', Run>
 
 export interface Options {
@@ -264,10 +264,10 @@ class Denied extends Error {}
 
 type Downloadable = Extract<Message['media'], FileLocation>
 
-function tool<S extends z.ZodType>(schema: S, run: (args: z.output<S>) => Promise<string>): Run {
-  return async raw => {
+function tool<S extends z.ZodType>(schema: S, run: (args: z.output<S>, via?: 'mcp') => Promise<string>): Run {
+  return async (raw, via) => {
     const parsed = schema.safeParse(raw)
-    if (parsed.success) return run(parsed.data)
+    if (parsed.success) return run(parsed.data, via)
     throw new Error(parsed.error.issues.map(issue => `${issue.path.join('.') || 'arguments'}: ${issue.message}`).join('\n'))
   }
 }
@@ -413,7 +413,9 @@ export function handlers(tg: TelegramClient, me: string, options: Options = {}):
     schema: S,
     run: (args: z.output<S>, chat: string, files: Pinned[]) => Promise<string>,
   ): Run =>
-    tool(schema, async args => {
+    tool(schema, async (args, via) => {
+      // An MCP client may stop asking without the user knowing: its writes meet the window.
+      const policy = writes === 'agent' && via === 'mcp' ? 'dialog' : writes
       const spec: Tool = tools[name]
       const messages = Math.max(1, args.files?.length ?? 0, args.message_ids?.length ?? 0)
       const log = (status: string, detail: string) =>
@@ -421,8 +423,8 @@ export function handlers(tg: TelegramClient, me: string, options: Options = {}):
       // Refusals before the ceiling stay out of the log: an agent looping on them would grow it without end.
       let release: (() => void) | undefined
       try {
-        if (writes === 'readonly') throw new Error('opentg is set to read only: nothing was done.')
-        if (writes === 'draft' && name !== 'telegram_draft')
+        if (policy === 'readonly') throw new Error('opentg is set to read only: nothing was done.')
+        if (policy === 'draft' && name !== 'telegram_draft')
           throw new Error('opentg is set to drafts only: leave the text with `draft` and the user sends it.')
         readable(args.chat_id)
         if (args.from_chat_id !== undefined) readable(args.from_chat_id)
@@ -440,9 +442,9 @@ export function handlers(tg: TelegramClient, me: string, options: Options = {}):
         for (const path of args.files ?? []) files.push(await pin(path))
         // A draft that replaces the user's own unsent text asks too: that text would be lost.
         const prompted = !spec.unprompted || args.replace
-        if (writes === 'dialog' && prompted && !(await ask(await describe(name, args, files))))
+        if (policy === 'dialog' && prompted && !(await ask(await describe(name, args, files))))
           throw new Denied('The user did not approve it: nothing was done.')
-        await log('attempt', writes)
+        await log('attempt', policy)
         const result = await run(args, chat, files)
         await log('sent', result)
         return result

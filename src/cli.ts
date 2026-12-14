@@ -20,7 +20,7 @@ Setup
                          --store keychain|1password|file (the session moves along)
                          --writes dialog|agent|draft|readonly
                          --window slip|chat|corner (how the approval window looks)
-                         --agents omp,claude,codex|none    --phone (log in without a QR code)
+                         --agents omp,claude,codex,claude-desktop,cursor|none    --phone (log in without a QR code)
   opentg doctor        check that everything is in place, and say how to fix what is not
   opentg writes        what was written as you, newest last (--since, --status, --chat-id, --limit)
   opentg auth login    log in by QR code (--phone: by phone number and code)

@@ -66,7 +66,7 @@ for the `api_id` and `api_hash` you get there.
 | `edit`, `delete`, `unschedule`, `forward`, `react`, `mark-read` | |
 
 Every command takes its arguments as flags: `opentg send --help`. `--text -` reads the text from stdin.
-`opentg mcp` serves the same tools to MCP clients.
+`opentg mcp` serves the same tools to MCP clients. Under the `agent` policy, a write that comes through MCP still opens opentg's window: an MCP client can stop asking without you noticing. Name the server `telegram`.
 
 A daemon holds the session in memory, so commands answer at once; it starts on the first command and
 `opentg daemon stop` ends it.
@@ -127,8 +127,10 @@ Whatever the policy:
 ## Agents
 
 `opentg setup` finds omp, Claude Code and Codex, gives each the opentg skill, and adds the rules that make it ask
-you before `send`, `edit`, `delete`, `unschedule`, `forward`, `react` and `mark-read`. Pick them yourself with
-`--agents omp,claude,codex` or `--agents none`. `opentg doctor` tells you what is wired and what is not.
+you before `send`, `edit`, `delete`, `unschedule`, `forward`, `react` and `mark-read`. It also finds Claude Desktop
+and Cursor, which have no shell to run the CLI from, and adds opentg's MCP server to them, named `telegram`. Pick
+them yourself with `--agents omp,claude,codex,claude-desktop,cursor` or `--agents none`. `opentg doctor` tells you
+what is wired and what is not.
 
 ## Where the session is kept
 

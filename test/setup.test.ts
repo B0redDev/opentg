@@ -1,7 +1,7 @@
 import { expect, spyOn, test } from 'bun:test'
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { isAbsolute, join } from 'node:path'
 import { agents, GATED, named, type OmpConfig } from '../src/agents.ts'
 import { legacyWrites } from '../src/config.ts'
 import { CONFIG, HOME, WINDOWS } from '../src/paths.ts'
@@ -83,6 +83,46 @@ test('Codex gets one prompt rule per write command after its own rules, once', a
 
 test('every command that sends or changes something is gated, and a draft is not', () => {
   expect(GATED).toEqual(['send', 'edit', 'delete', 'unschedule', 'forward', 'react', 'mark-read'])
+})
+
+test("Cursor gets opentg's MCP server next to the ones it has, once", async () => {
+  const home = mkdtempSync(join(tmpdir(), 'opentg-cursor-'))
+  const file = join(home, '.cursor/mcp.json')
+  mkdirSync(join(home, '.cursor'))
+  writeFileSync(file, JSON.stringify({ mcpServers: { codegraph: { command: 'codegraph' } }, other: 1 }))
+  const cursor = agent(home, 'Cursor')
+  expect(await cursor.missing()).toEqual([expect.stringContaining(file)])
+  await cursor.install()
+  await cursor.install()
+  const { mcpServers, other } = JSON.parse(readFileSync(file, 'utf8'))
+  expect(other).toBe(1)
+  expect(mcpServers.codegraph).toEqual({ command: 'codegraph' })
+  expect(mcpServers.telegram.args.at(-1)).toBe('mcp')
+  expect(isAbsolute(mcpServers.telegram.command)).toBe(true)
+  expect(mcpServers.telegram.env).toEqual({ PATH: process.env.PATH ?? '', OPENTG_HOME: HOME })
+  expect(backups(join(home, '.cursor'), 'mcp.json')).toHaveLength(1)
+  expect(await cursor.missing()).toEqual([])
+  const stale = { command: '/nope' }
+  const elsewhere = { env: { ...mcpServers.telegram.env, OPENTG_HOME: join(home, 'other-profile') } }
+  const joined = { args: [mcpServers.telegram.args.join(' ')] }
+  for (const change of [stale, elsewhere, joined]) {
+    writeFileSync(file, JSON.stringify({ mcpServers: { telegram: { ...mcpServers.telegram, ...change } } }))
+    expect(await cursor.missing()).not.toEqual([])
+  }
+})
+
+test('Claude Desktop is found by its folder, and gets its config file there', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'opentg-desktop-'))
+  const dir = join(
+    home,
+    process.platform === 'darwin' ? 'Library/Application Support/Claude' : WINDOWS ? 'AppData/Roaming/Claude' : '.config/Claude',
+  )
+  expect(agent(home, 'Claude Desktop').found()).toBe(false)
+  mkdirSync(dir, { recursive: true })
+  const desktop = agent(home, 'Claude Desktop')
+  expect(desktop.found()).toBe(true)
+  await desktop.install()
+  expect(JSON.parse(readFileSync(join(dir, 'claude_desktop_config.json'), 'utf8')).mcpServers.telegram.args.at(-1)).toBe('mcp')
 })
 
 const backups = (dir: string, name: string) =>
