@@ -159,6 +159,14 @@ test("omp: the rules of the folder setup runs in are not copied into the user's 
   expect(omp.rules()).toEqual(GATED.map(verb => ({ match: `*opentg ${verb}*`, approval: 'prompt' })))
 })
 
+test("omp: the user's own rule denying a write stays ahead of opentg's prompt", async () => {
+  const deny = { match: '*opentg delete*', approval: 'deny' }
+  const omp = fakeOmp([{ match: '*opentg*', approval: 'allow' }, deny])
+  await agent(mkdtempSync(join(tmpdir(), 'opentg-omp-home-')), 'omp', omp.config).install()
+  expect(omp.rules()[0]).toEqual(deny)
+  expect(omp.rules()).not.toContainEqual({ match: '*opentg delete*', approval: 'prompt' })
+})
+
 const prompts = GATED.map(verb => ({ match: `*opentg ${verb}*`, approval: 'prompt' }))
 
 test('omp: an allow rule ahead of the approval rules is found, and the rules move in front of it', async () => {

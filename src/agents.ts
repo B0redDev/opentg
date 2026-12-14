@@ -92,7 +92,10 @@ function omp(home: string, config: OmpConfig): Agent {
       const global = listed['bash.patterns'] === undefined ? [] : OmpPatterns.parse(listed['bash.patterns']).value
       const ours = (rule: { match?: string; approval?: string }) =>
         rule.approval === 'prompt' && rule.match !== undefined && wanted.includes(rule.match)
-      const next = [...wanted.map(match => ({ match, approval: 'prompt' })), ...global.filter(rule => !ours(rule))]
+      // A rule of the user's that denies one of these commands is stricter than ours: it stays in front.
+      const denied = global.filter(rule => rule.approval === 'deny' && rule.match !== undefined && wanted.includes(rule.match))
+      const prompts = wanted.filter(match => !denied.some(rule => rule.match === match)).map(match => ({ match, approval: 'prompt' }))
+      const next = [...denied, ...prompts, ...global.filter(rule => !ours(rule) && !denied.includes(rule))]
       const settings = join((await config('path')).trim(), 'config.yml')
       if (existsSync(settings)) copyFileSync(settings, backup(settings))
       await config('set', 'bash.patterns', JSON.stringify(next))

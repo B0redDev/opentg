@@ -19,7 +19,8 @@ const target = {
 const limit = (fallback: number) => z.number().int().min(1).max(200).optional().describe(`Default ${fallback}`)
 const markdown = z.boolean().optional().describe('Parse text as Markdown (**bold**, `code`, [link](url)); default plain')
 const date = z.iso.date().optional().describe('YYYY-MM-DD, your local time')
-const message_ids = z.array(z.number().int()).min(1).max(100).describe('Up to 100 message ids')
+// No more than the hourly ceiling of writes, which counts each message.
+const message_ids = z.array(z.number().int()).min(1).max(30).describe('Up to 30 message ids')
 const reply_to = z.number().int().optional().describe('Message id to reply to')
 const topic_id = z.number().int().optional().describe('Topic of a forum group, from the topics list')
 

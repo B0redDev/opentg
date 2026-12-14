@@ -389,14 +389,14 @@ test('writes running side by side cannot pass the ceiling, and a failed one give
   for (let i = 0; i < 31; i++) await expect(broken.run.telegram_send({ ...to, text: 'hello' })).rejects.toThrow('network')
 })
 
-test('a call carries at most 100 ids or 10 files, and counts as every message it touches', async () => {
+test('a call carries at most 30 ids or 10 files, and counts as every message it touches', async () => {
   const ids = (count: number) => Array.from({ length: count }, (_, index) => index + 1)
   const { run } = fake({
     getMessages: async (_chat: number, wanted: number[]) => wanted.map(id => message(id, `text ${id}`)),
     forwardMessagesById: async () => [{ id: 9 }],
   })
   const forward = (count: number) => run.telegram_forward({ ...to, from_chat_id: -5, message_ids: ids(count) })
-  await expect(forward(101)).rejects.toThrow('Too big')
+  await expect(forward(31)).rejects.toThrow('Too big')
   await expect(run.telegram_send({ ...to, files: ids(11).map(n => `/tmp/${n}`) })).rejects.toThrow('Too big')
   await forward(20)
   await expect(forward(11)).rejects.toThrow('ceiling')

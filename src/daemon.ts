@@ -3,7 +3,7 @@ import { join } from 'node:path'
 import { z } from 'zod'
 import { calls } from './approval.ts'
 import { build, HOME, makeHome, SOCKET } from './paths.ts'
-import { BODY, CALL_LIMIT, up } from './rpc.ts'
+import { BODY, limitOf, up } from './rpc.ts'
 
 type Run = (args: unknown) => Promise<string>
 type Handlers = Record<string, Run>
@@ -44,7 +44,12 @@ export function listen(socket: string, ready: Promise<Handlers>, stamp: string, 
       // A call waits for Touch ID on the first one, for the user's window, for uploads: what bounds it is below.
       server.timeout(request, 0)
       try {
-        const { tool, args } = Request.parse(await within(request.json(), AbortSignal.timeout(SENDING)))
+        const body = await within(request.json(), AbortSignal.timeout(SENDING)).catch(error => {
+          throw error instanceof Error && error.name === 'TimeoutError'
+            ? new Error('The request took too long to arrive: nothing was done.')
+            : error
+        })
+        const { tool, args } = Request.parse(body)
         if (tool === 'ping') return Response.json({ ok: stamp })
         if (tool === 'stop') {
           // A call that found the daemon old stops that one: not the newer one that another call just started.
@@ -58,7 +63,7 @@ export function listen(socket: string, ready: Promise<Handlers>, stamp: string, 
           return Response.json({ error }, { status: 503 })
         }
         // Counted until the call ends, not until it is given up on: it goes on running.
-        const limit = AbortSignal.timeout(CALL_LIMIT)
+        const limit = AbortSignal.timeout(limitOf(tool))
         running++
         const work = calls.run(limit, () => dispatch(tool, args))
         const done = () => {

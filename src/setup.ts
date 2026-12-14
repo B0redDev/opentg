@@ -237,7 +237,10 @@ export async function setup(argv: string[]): Promise<void> {
   const previous = existing && openStore(existing.store)
   let from: Store | undefined
   if (previous && previous.where !== secrets.where && !saved.session) {
-    const old = await previous.read()
+    const old = await previous.read().catch((error): Partial<Secrets> => {
+      console.log(`Could not read ${previous.where} (${error instanceof Error ? error.message : error}): logging in again.`)
+      return {}
+    })
     if (old.apiId && old.apiHash && old.session) {
       saved = old
       from = previous
@@ -258,17 +261,21 @@ export async function setup(argv: string[]): Promise<void> {
     saveConfig({ ...existing, store, window })
     await login(flags.phone, secrets, writes)
   } else {
-    // The policy first: the config's change is what restarts the daemon, which must then find the new policy.
     if (from || writes !== saved.writes) {
       if (!apiId || !apiHash) throw new Error('The saved session has no api_id: run `opentg auth logout`, then `opentg setup`.')
       await secrets.save({ apiId, apiHash, session, writes })
+      // The daemon reads the policy and the store when it starts: the one running has the old ones.
+      await call('stop', {}, false).catch(() => {})
     }
     if (from) {
       if ((await secrets.read()).session !== session) throw new Error(`The session did not reach ${secrets.where}: it stays where it was.`)
       console.log(`The session moved to ${secrets.where}.`)
     }
     saveConfig({ ...existing, store, window })
-    if (from) await forget(from)
+    if (from)
+      await forget(from).catch(error =>
+        console.log(`The session is still in ${from.where} too (${error instanceof Error ? error.message : error}): remove it there by hand.`),
+      )
   }
 
   for (const agent of wiring ?? agents().filter(a => a.found())) {

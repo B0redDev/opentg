@@ -6,7 +6,11 @@ import { build, LOG, makeHome, SELF, SOCKET } from './paths.ts'
 /** The most a request may carry, in bytes. */
 export const BODY = 1 << 20
 /** The longest a call may take: a `wait` of 280 seconds, or a write after the two minutes of its window, queued behind another. */
-export const CALL_LIMIT = 10 * 60_000
+const CALL_LIMIT = 10 * 60_000
+/** Moving a file of up to a gigabyte, over a slow line. */
+const TRANSFER_LIMIT = 2 * 60 * 60_000
+const TRANSFERS: Record<string, true> = { telegram_download: true, telegram_transcribe: true, telegram_send: true }
+export const limitOf = (tool: string) => (Object.hasOwn(TRANSFERS, tool) ? TRANSFER_LIMIT : CALL_LIMIT)
 /** What a daemon that is up answers a ping or a stop within. */
 const QUICK = 5_000
 const START = 30_000
@@ -21,8 +25,8 @@ async function post(tool: string, args: unknown): Promise<string> {
     unix: SOCKET,
     method: 'POST',
     body,
-    // The daemon gives up on a call by itself at CALL_LIMIT; this is for a daemon that does not answer at all.
-    signal: AbortSignal.timeout(quick ? QUICK : CALL_LIMIT + QUICK),
+    // The daemon gives up on a call by itself; this is for a daemon that does not answer at all.
+    signal: AbortSignal.timeout(quick ? QUICK : limitOf(tool) + QUICK),
     timeout: false,
   })
   const reply = Reply.safeParse(await response.json().catch(() => null))

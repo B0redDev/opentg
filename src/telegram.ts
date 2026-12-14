@@ -396,7 +396,8 @@ export function handlers(tg: TelegramClient, me: string, options: Options = {}):
       const messages = Math.max(1, args.files?.length ?? 0, args.message_ids?.length ?? 0)
       const log = (status: string, detail: string) =>
         record({ tool: name, chat_id: args.chat_id, messages, status, detail })
-      let release = () => {}
+      // Refusals before the ceiling stay out of the log: an agent looping on them would grow it without end.
+      let release: (() => void) | undefined
       try {
         if (writes === 'readonly') throw new Error('opentg is set to read only: nothing was done.')
         if (writes === 'draft' && name !== 'telegram_draft')
@@ -423,8 +424,10 @@ export function handlers(tg: TelegramClient, me: string, options: Options = {}):
         await log('sent', result)
         return result
       } catch (error) {
-        release()
-        await log(error instanceof Denied ? 'denied' : 'failed', error instanceof Error ? error.message : String(error))
+        if (release) {
+          release()
+          await log(error instanceof Denied ? 'denied' : 'failed', error instanceof Error ? error.message : String(error))
+        }
         throw error
       }
     })
@@ -621,8 +624,8 @@ export function handlers(tg: TelegramClient, me: string, options: Options = {}):
     telegram_wait: tool(tools.telegram_wait.input, async ({ chat_id, after_id, timeout = 60 }) => {
       readable(chat_id)
       const since = after_id ?? (await tg.getHistory(chat_id, { limit: 1 }))[0]?.id ?? 0
-      const incoming = async () =>
-        (await tg.getHistory(chat_id, { limit: WAIT_MESSAGES, minId: since })).filter(m => m.id > since && !m.isOutgoing)
+      const page = () => tg.getHistory(chat_id, { limit: WAIT_MESSAGES, minId: since })
+      const newer = (found: Message[]) => found.filter(m => m.id > since && !m.isOutgoing)
       const signal = AbortSignal.timeout(timeout * 1000)
       try {
         await listen(1)
@@ -634,7 +637,7 @@ export function handlers(tg: TelegramClient, me: string, options: Options = {}):
           const looking = new AbortController()
           const arrived = once(arrivals, String(chat_id), { signal: AbortSignal.any([signal, looking.signal]) }).catch(() => {})
           try {
-            if (signal.aborted || (await incoming()).length > 0) break
+            if (signal.aborted || newer(await page()).length > 0) break
             await Promise.race([arrived, Bun.sleep(RECHECK_MS)])
           } finally {
             looking.abort()
@@ -644,11 +647,12 @@ export function handlers(tg: TelegramClient, me: string, options: Options = {}):
       } finally {
         await Promise.allSettled([tg.closeChat(chat_id), listen(-1)])
       }
-      const messages = (await incoming()).toReversed()
+      const latest = await page()
+      const messages = newer(latest).toReversed()
       const [first] = messages
       if (!first) return `No new message in ${timeout} s.`
       const cut =
-        messages.length >= WAIT_MESSAGES
+        latest.length >= WAIT_MESSAGES
           ? `Only the newest ${WAIT_MESSAGES} are shown; earlier ones came after #${since}: read them with messages and before_id=${first.id}.\n`
           : ''
       return `${UNTRUSTED}${cut}${messages.map(m => line(m, { withTopic: true })).join('\n')}`
@@ -666,17 +670,24 @@ export function handlers(tg: TelegramClient, me: string, options: Options = {}):
           'No speech-to-text command: set "transcribe" in the opentg config to one that takes an audio file and prints its text.',
         )
       const command = shellWords(transcriber)
+      if (!command.length) throw new Error('The "transcribe" command in the opentg config is empty.')
       const file = await locate(chat_id, message_id)
       if (file.type !== 'voice' && file.type !== 'audio' && file.type !== 'video')
         throw new Error(`Message #${message_id} holds a ${file.type}, not audio or video.`)
       const path = await save(chat_id, message_id, file)
+      const began = Date.now()
       const speech = Bun.spawn([...command, path], { stdout: 'pipe', stderr: 'pipe', timeout: TRANSCRIBE_MS })
       const [text, error, code] = await Promise.all([
         new Response(speech.stdout).text(),
         new Response(speech.stderr).text(),
         speech.exited,
       ])
-      if (speech.signalCode) throw new Error(`${transcriber} took over ${TRANSCRIBE_MS / 1000} s and was stopped.`)
+      if (speech.signalCode)
+        throw new Error(
+          Date.now() - began >= TRANSCRIBE_MS
+            ? `${transcriber} took over ${TRANSCRIBE_MS / 1000} s and was stopped.`
+            : `${transcriber} was ended by ${speech.signalCode}.`,
+        )
       if (code !== 0) throw new Error(`${transcriber} failed: ${error.trim()}`)
       // A transcript is one long line, which agent harnesses cut: wrap it.
       return `${UNTRUSTED}${text.trim().replace(/(.{1,100})(\s+|$)/g, '$1\n').trimEnd()}`

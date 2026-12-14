@@ -22,6 +22,8 @@ mkdir -p "$dir"
 # Inside the install dir, so that the final mv is a rename on one filesystem: a running opentg is replaced whole or not at all.
 tmp="$(mktemp -d "$dir/.opentg-install.XXXXXX")"
 trap 'rm -rf "$tmp"' EXIT
+# dash skips the EXIT trap on a signal: exiting runs it.
+trap 'exit 1' INT TERM
 
 curl -fsSL "$base/$asset" -o "$tmp/$asset"
 curl -fsSL "$base/checksums.txt" -o "$tmp/checksums.txt"

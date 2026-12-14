@@ -119,7 +119,7 @@ Whatever the policy:
 - the chat where Telegram sends login codes can't be read or written to;
 - every write is logged when it is tried and when it is sent, denied or fails, and more than 30 messages in an hour
   are refused;
-- one write touches at most 100 messages or 10 files, and a scheduled send takes a local `YYYY-MM-DDTHH:MM`.
+- one write touches at most 30 messages or 10 files, and a scheduled send takes a local `YYYY-MM-DDTHH:MM`.
 
 ## Agents
 
