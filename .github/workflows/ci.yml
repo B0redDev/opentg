@@ -1,19 +1,26 @@
 name: CI
 
+# Every branch push runs once; a pull request from a fork runs on its own event, because its branch is not pushed here.
 on:
   push:
-    branches: [main]
+    branches: ['**']
   pull_request:
+
+permissions:
+  contents: read
 
 jobs:
   check:
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.fork
     strategy:
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v5
-      - uses: oven-sh/setup-bun@v2
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: 1.4.5
       - run: bun install --frozen-lockfile
@@ -21,28 +28,37 @@ jobs:
       - run: bun test
 
   window:
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.fork
     strategy:
       matrix:
         os: [ubuntu-24.04, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
       - if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libgtk-4-dev
+      - run: cargo fmt --manifest-path window/Cargo.toml --check
       - run: cargo clippy --locked --manifest-path window/Cargo.toml -- -D warnings
+      - run: cargo test --locked --manifest-path window/Cargo.toml
 
   # The window on a real Mac (arm64): slip and chat take the keyboard from the app in front, corner never does.
   window-macos:
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.fork
     runs-on: macos-latest
     defaults:
       run:
         working-directory: window
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
       - run: cargo build --locked
+      - run: cargo test --locked
       - run: mkdir -p shots && osascript -l JavaScript macos-probe.js "$PWD/target/debug/opentg-window" "$PWD/shots"
       - if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: macos-window-shots
           path: window/shots
