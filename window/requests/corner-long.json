@@ -1,0 +1,15 @@
+{
+  "layout": "corner",
+  "title": "Send to Mario Rossi?",
+  "action": "Send",
+  "danger": false,
+  "chat": { "name": "Mario Rossi", "detail": "@mariorossi · private chat" },
+  "before": [
+    { "out": false, "from": "Mario Rossi", "text": "Can you send me the draft contract before Thursday?", "at": "2026-12-14 09:12" }
+  ],
+  "subject": [],
+  "text": "Hi Mario, confirming Thursday at 3 pm. I'll bring the draft contract so we can go through it together, and the revised budget for the second quarter.\n\nIf anything changes before then, I will write here first.",
+  "files": ["/Users/mario/Documents/contract-draft-v2.pdf, 212 KB"],
+  "notes": [{ "icon": "mute", "text": "silent" }],
+  "seconds": 120
+}

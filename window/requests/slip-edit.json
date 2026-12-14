@@ -1,0 +1,15 @@
+{
+  "layout": "slip",
+  "title": "Edit your message in Mario Rossi?",
+  "action": "Save",
+  "danger": false,
+  "chat": { "name": "Mario Rossi", "detail": "@mariorossi · private chat" },
+  "before": [
+    { "out": true, "from": "You", "text": "Confirming Thursday at 3 pm.", "at": "2026-12-13 17:40" }
+  ],
+  "subject": [],
+  "text": "Confirming Thursday at 4 pm.",
+  "files": [],
+  "notes": [{ "icon": "info", "text": "Replaces the text above" }],
+  "seconds": 120
+}

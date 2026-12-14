@@ -2,7 +2,7 @@
 
 use std::io::{Read, Write};
 use std::sync::LazyLock;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use nsh_core::canvas::{LineCap, LineJoin, svg_path};
 use nsh_core::desktop::{
@@ -71,24 +71,28 @@ pub struct Request {
     pub seconds: u32,
 }
 
+/// What the window reads of a request: more would only stall it, and the text cut at this fails to parse.
+const REQUEST_LIMIT: u64 = 1 << 20;
+
+fn parse(input: impl Read) -> Result<Request, String> {
+    let mut json = String::new();
+    input
+        .take(REQUEST_LIMIT)
+        .read_to_string(&mut json)
+        .map_err(|error| error.to_string())?;
+    serde_json::from_str(&json).map_err(|error| error.to_string())
+}
+
 /// The request, on stdin. A debug build reads the file `OPENTG_WINDOW_REQUEST` names instead (a development host
 /// has no stdin to give). A release build never does: whoever set it would choose what the user approves.
 static REQUEST: LazyLock<Request> = LazyLock::new(|| {
     let file = std::env::var_os("OPENTG_WINDOW_REQUEST").filter(|_| cfg!(debug_assertions));
-    let json = match file {
-        Some(path) => std::fs::read_to_string(path),
-        None => {
-            let mut input = String::new();
-            // A request past this would only stall the window; cut, it fails to parse and denies.
-            std::io::stdin()
-                .take(1 << 20)
-                .read_to_string(&mut input)
-                .map(|_| input)
-        }
+    let request = match file {
+        Some(path) => std::fs::File::open(path)
+            .map_err(|error| error.to_string())
+            .and_then(parse),
+        None => parse(std::io::stdin()),
     };
-    let request = json
-        .map_err(|error| error.to_string())
-        .and_then(|json| serde_json::from_str(&json).map_err(|error| error.to_string()));
     request.unwrap_or_else(|error| {
         eprintln!("opentg-window: no request to show: {error}");
         std::process::exit(2)
@@ -133,6 +137,7 @@ struct Asking {
     /// When the window came on the screen, and when it took the keyboard: when it was built, until it has.
     shown: Signal<Instant>,
     keyed: Signal<Instant>,
+    deadline: Deadline,
 }
 
 /// Whether the first moment after `since` is over.
@@ -147,6 +152,8 @@ impl Asking {
         if self.verdict.get_untracked().is_some() || approve && !settled(self.shown) {
             return;
         }
+        // The countdown only ticks once a second: a yes after the time is up is a no.
+        let approve = approve && !self.deadline.left().is_zero();
         self.verdict.set(Some(approve));
         if approve {
             // Long enough to see the write marked as approved.
@@ -223,19 +230,21 @@ fn progress(
 const CIRCLE: &str = "M2.25 8a5.75 5.75 0 1 0 11.5 0a5.75 5.75 0 1 0 -11.5 0";
 
 /// One of the page's icons, stroked on a 16-point grid.
-fn icon(name: &str, side: f32, color: AdaptiveColor) -> CanvasView {
+fn icon(name: &str, side: f32, color: impl Fn() -> AdaptiveColor + 'static) -> CanvasView {
     let paths: &[&str] = match name {
         "file" => &["M4 1.75h5.5l3 3v9.5H4zM9.25 1.75V5h3.25"],
         "clock" => &[CIRCLE, "M8 4.75V8l2.25 1.5"],
         "mute" => &["M4.5 11.5V7a3.5 3.5 0 0 1 7 0v4.5l1 1h-9zM7 14.25h2M2.5 2.5l11 11"],
         "trash" => &["M3 4.5h10M6.25 4.5V2.75h3.5V4.5M4.5 4.5l.5 8.75h6l.5-8.75"],
+        "down" => &["M4 6.25l4 4 4-4"],
+        "up" => &["M4 9.75l4-4 4 4"],
         _ => &[CIRCLE, "M8 7.25v3.5M8 5.1v.1"],
     };
     let paths: Vec<_> = paths.iter().map(|d| svg_path(d)).collect();
     canvas(move || {
         let painter = Painter::new()
             .scale(side / 16.0, side / 16.0)
-            .stroke_color(now(color))
+            .stroke_color(now(color()))
             .line_width(1.4)
             .line_cap(LineCap::Round)
             .line_join(LineJoin::Round);
@@ -284,10 +293,26 @@ fn clock(seconds: u32) -> String {
     format!("{}:{:02}", seconds / 60, seconds % 60)
 }
 
-/// "2026-12-02 14:02" from the daemon, in local time: only the time when it is today's.
+/// "2026-12-02 14:02" from the daemon, already in local time, the way people say it: the time alone for today,
+/// then "Yesterday 14:02", "2 Dec, 14:02", and the year once it is not this one. What it cannot read stays as it came.
+fn readable(stamp: &str, today: NaiveDate) -> String {
+    let Ok(when) = NaiveDateTime::parse_from_str(stamp, "%Y-%m-%d %H:%M") else {
+        return stamp.to_owned();
+    };
+    let (day, time) = (when.date(), when.format("%H:%M"));
+    if day == today {
+        time.to_string()
+    } else if today.pred_opt() == Some(day) {
+        format!("Yesterday {time}")
+    } else if day.year() == today.year() {
+        format!("{}, {time}", when.format("%-d %b"))
+    } else {
+        format!("{}, {time}", when.format("%-d %b %Y"))
+    }
+}
+
 fn at(stamp: &str) -> String {
-    let today = chrono::Local::now().format("%Y-%m-%d ").to_string();
-    stamp.strip_prefix(&today).unwrap_or(stamp).to_owned()
+    readable(stamp, chrono::Local::now().date_naive())
 }
 
 fn key(label: &'static str) -> Text {
@@ -374,8 +399,56 @@ fn file(name: &str) -> View {
         .flex_row()
         .items_center()
         .gap(px(8.0))
-        .child(icon("file", 16.0, INK))
+        .child(icon("file", 16.0, || INK))
         .child(text(name.to_owned()).flex_shrink(1.0).text_size(px(13.0)))
+}
+
+/// What the write does to the messages it acts on.
+fn heading(danger: bool, count: usize) -> &'static str {
+    match (danger, count) {
+        (true, _) => "Will be deleted",
+        (false, 1) => "Affected message",
+        (false, _) => "Affected messages",
+    }
+}
+
+/// Where the write goes: the chat's name, then what the daemon knows of it.
+fn destination(chat: &Chat) -> String {
+    if chat.detail.is_empty() {
+        chat.name.clone()
+    } else {
+        format!("{} · {}", chat.name, chat.detail)
+    }
+}
+
+/// The corner's text under its title, in the order that matters: what is being sent first, so that nothing
+/// quoted pushes it below the fold, then each of the rest under its own name.
+fn corner_body(request: &Request) -> String {
+    let quoted = |bubbles: &[Bubble], words: &'static str| {
+        bubbles
+            .iter()
+            .map(|bubble| bubble.text.as_str())
+            .filter(|text| !text.is_empty())
+            .map(|text| format!("{words}: {text}"))
+            .collect::<Vec<_>>()
+    };
+    std::iter::once(request.text.clone())
+        .chain(request.files.iter().map(|name| format!("File: {name}")))
+        .chain(quoted(&request.before, "Context"))
+        .chain(quoted(&request.subject, heading(request.danger, 1)))
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// A small label over a group of messages: in the accent colour (red for a deletion) when the write acts on them.
+fn section(words: &str, acted: bool) -> Text {
+    text(words.to_owned())
+        .text_size(px(11.0))
+        .line_height(px(16.5))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(move || if acted { go() } else { MUTED })
+        .mb(px(2.0))
 }
 
 fn slip(asking: Asking) -> View {
@@ -421,15 +494,27 @@ fn slip(asking: Asking) -> View {
             .text_size(px(15.0))
             .line_height(px(23.25))
     };
-    let quoted = request.before.iter().chain(&request.subject).map(|bubble| {
-        row()
-            .child(by(format!("{}, {}", bubble.from, at(&bubble.at))))
-            .child(message(&bubble.text))
-    });
+    let quote = |bubbles: &[Bubble], words: &str, acted: bool| {
+        bubbles
+            .iter()
+            .enumerate()
+            .map(|(index, bubble)| {
+                row()
+                    .child((index == 0).then(|| section(words, acted)))
+                    .child(by(format!("{} · {}", bubble.from, at(&bubble.at))))
+                    .child(message(&bubble.text))
+            })
+            .collect::<Vec<_>>()
+    };
     let body = scroll().flex_shrink(1.0).child(
         view()
             .px(px(20.0))
-            .child(quoted.collect::<Vec<_>>())
+            .child(quote(&request.before, "Context", false))
+            .child(quote(
+                &request.subject,
+                heading(request.danger, request.subject.len()),
+                true,
+            ))
             .child((!request.text.is_empty()).then(|| row().child(message(&request.text))))
             .child((!request.files.is_empty()).then(|| {
                 row()
@@ -442,7 +527,7 @@ fn slip(asking: Asking) -> View {
                         .flex_row()
                         .items_center()
                         .gap(px(8.0))
-                        .child(icon(&note.icon, 16.0, MUTED))
+                        .child(icon(&note.icon, 16.0, || MUTED))
                         .child(
                             text(note.text.clone())
                                 .flex_shrink(1.0)
@@ -503,13 +588,13 @@ fn chat(asking: Asking) -> View {
                 .flex_1()
                 .min_w(px(0.0))
                 .child(
-                    text(request.chat.name.clone())
+                    text(request.title.clone())
                         .text_size(px(14.5))
                         .line_height(px(18.85))
                         .font_weight(FontWeight::SEMIBOLD),
                 )
                 .child(
-                    text(request.chat.detail.clone())
+                    text(destination(&request.chat))
                         .text_size(px(12.5))
                         .line_height(px(18.75))
                         .text_color(MUTED),
@@ -540,6 +625,8 @@ fn chat(asking: Asking) -> View {
     };
     let message = |message: &Bubble, subject: bool| {
         let shown = bubble(message.out)
+            // A deletion is named on the message, not only drawn in red around it.
+            .child((subject && request.danger).then(|| section(heading(true, 1), true)))
             .child(
                 (!message.out && message.from != request.chat.name)
                     .then(|| by(message.from.clone())),
@@ -577,7 +664,7 @@ fn chat(asking: Asking) -> View {
                     .flex_row()
                     .items_center()
                     .gap(px(8.0))
-                    .child(icon("file", 16.0, INK))
+                    .child(icon("file", 16.0, ink))
                     .child(
                         text(name.clone())
                             .flex_shrink(1.0)
@@ -603,7 +690,7 @@ fn chat(asking: Asking) -> View {
             .border_1()
             .border_color(LINE)
             .bg(SURFACE)
-            .child(icon(&note.icon, 14.0, MUTED))
+            .child(icon(&note.icon, 14.0, || MUTED))
             .child(
                 text(note.text.clone())
                     .flex_shrink(1.0)
@@ -662,6 +749,16 @@ fn chat(asking: Asking) -> View {
         .child(footer)
 }
 
+/// What two lines of the corner's text take: taller than this, and it has more to show.
+const CORNER_LINE: f32 = 20.3;
+const FOLD: f32 = 2.0 * CORNER_LINE + 1.0;
+
+fn corner_text(words: &str) -> Text {
+    text(words.to_owned())
+        .text_size(px(14.0))
+        .line_height(px(CORNER_LINE))
+}
+
 fn corner(asking: Asking) -> View {
     let request = request();
     let left = asking.left;
@@ -693,19 +790,25 @@ fn corner(asking: Asking) -> View {
         )
         .child(tag(move || clock(left.get())));
 
-    // What is being sent comes first: quoted messages must not push it below the fold.
-    let touched = request
-        .before
-        .iter()
-        .chain(&request.subject)
-        .map(|message| message.text.as_str());
-    let everything = std::iter::once(request.text.as_str())
-        .chain(request.files.iter().map(String::as_str))
-        .chain(touched)
-        .filter(|words| !words.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n");
+    let body = corner_body(request);
     let open = signal(false);
+    let toggle = move || open.update(|open| *open = !*open);
+    // The text laid out in full by a twin nobody sees: taller than two lines, and the card has more to show.
+    let full = signal(0.0_f32);
+    let twin = view()
+        .absolute()
+        .top(px(0.0))
+        .left(px(0.0))
+        .right(px(0.0))
+        .h(px(0.0))
+        .overflow_hidden()
+        .invisible()
+        .child(
+            view()
+                .flex_shrink(0.0)
+                .on_layout(move |frame: &Bounds<Points>| full.set(frame.size.height.0))
+                .child(corner_text(&body)),
+        );
     let more = scroll().flex_shrink(1.0).min_h(px(0.0)).mt(px(10.0)).child(
         view()
             .tooltip(text("Show all of it"))
@@ -731,11 +834,27 @@ fn corner(asking: Asking) -> View {
         .min_h(px(0.0))
         .child(header)
         .child(more)
+        .child(expand)
         .child(footer)
 }
 
+/// How long the corner's button takes to fill while it is held, and to empty once let go.
+const HOLD_MS: f32 = 650.0;
+const RELEASE_MS: f32 = 180.0;
+
+/// How full the button is `elapsed_ms` after it was `filled`: filling while `holding`, emptying otherwise.
+fn hold_step(filled: f32, holding: bool, elapsed_ms: f32) -> f32 {
+    let step = if holding {
+        elapsed_ms / HOLD_MS
+    } else {
+        -elapsed_ms / RELEASE_MS
+    };
+    (filled + step).clamp(0.0, 1.0)
+}
+
 /// The corner's approve button: it fills while it is held down and approves once full; letting go
-/// before that empties it again.
+/// before that empties it again. From the keyboard (Return or Space, which reach it only while the card
+/// has the focus) it fills the same way: a repeat starts nothing, and a key up or the focus leaving lets go.
 fn hold(asking: Asking) -> View {
     let filled = signal(0.0_f32);
     let held = signal(false);
@@ -752,12 +871,7 @@ fn hold(asking: Asking) -> View {
                 let elapsed = frame.saturating_duration_since(last).as_secs_f32() * 1000.0;
                 last = frame;
                 let holding = held.get_untracked();
-                let step = if holding {
-                    elapsed / 650.0
-                } else {
-                    -elapsed / 180.0
-                };
-                let next = (filled.get_untracked() + step).clamp(0.0, 1.0);
+                let next = hold_step(filled.get_untracked(), holding, elapsed);
                 filled.set(next);
                 if holding && next == 1.0 {
                     asking.decide(true);
@@ -768,6 +882,17 @@ fn hold(asking: Asking) -> View {
                 }
             }
         });
+    };
+    let start = move || {
+        filled.set(0.0);
+        held.set(true);
+        run();
+    };
+    let stop = move || {
+        if held.get_untracked() {
+            held.set(false);
+            run();
+        }
     };
     let words = move || format!("Hold to {}", request().action.to_lowercase());
     // The same label in the colour that reads on the fill, shown only where the fill has reached:
@@ -800,16 +925,23 @@ fn hold(asking: Asking) -> View {
         .border_color(go())
         .bg(RAISED)
         .overflow_hidden()
+        .role(AccessibilityRole::Button)
+        .label(words())
+        .hint("Press and hold to confirm")
         .on_layout(move |frame: &Bounds<Points>| width.set(frame.size.width.0))
-        .on_press_down(move || {
-            filled.set(0.0);
-            held.set(true);
-            run();
+        .on_press_down(start)
+        .on_press_up(stop)
+        .on_key_down(move |event: &KeyEvent| {
+            if !event.repeat && matches!(&*event.key, "Enter" | " ") && settled(asking.keyed) {
+                start();
+            }
         })
-        .on_press_up(move || {
-            held.set(false);
-            run();
+        .on_key_up(move |event: &KeyEvent| {
+            if matches!(&*event.key, "Enter" | " ") {
+                stop();
+            }
         })
+        .on_blur(stop)
         .child(progress(go, move || filled.get()))
         .child(label(words()))
         .child(over)
@@ -820,6 +952,9 @@ fn hold(asking: Asking) -> View {
 fn native(registry: &mut Registry) {
     registry.register::<App>();
 }
+
+/// What the window is called to the system: the app switcher must not show who the write goes to.
+pub const TITLE: &str = "opentg: approve";
 
 /// The application's root: the one window, as tall as what it shows.
 #[component]
@@ -856,17 +991,16 @@ pub fn App() -> impl IntoElement {
         } else {
             WindowKind::Normal
         })
-        .title(request.title.clone())
+        .title(TITLE)
         .default_position(position)
         .attributes(attributes)
         .content(move || {
-            let limit = Duration::from_secs(request.seconds.into());
-            let (wall, started) = (std::time::SystemTime::now() + limit, clock_now());
             let asking = Asking {
                 left: signal(request.seconds),
                 verdict: signal(None),
                 shown: signal(clock_now()),
                 keyed: signal(clock_now()),
+                deadline: Deadline::new(request.seconds),
             };
             // A slow start shows the window more than a second after this runs: the first moment
             // counts from the first time it is on the screen and the first time it has the keyboard.
@@ -886,17 +1020,10 @@ pub fn App() -> impl IntoElement {
                     seen.replace((shown || state.visible, keyed || state.focused));
                 }
             });
-            // The wall clock keeps going while the machine sleeps, the monotonic one cannot be set back:
-            // whichever runs out first ends it.
             set_interval(Duration::from_secs(1), move || {
-                let by_wall = wall
-                    .duration_since(std::time::SystemTime::now())
-                    .unwrap_or_default();
-                let by_clock = limit.saturating_sub(clock_now().saturating_duration_since(started));
-                asking
-                    .left
-                    .set(by_wall.min(by_clock).as_secs_f32().ceil() as u32);
-                if asking.left.get_untracked() == 0 {
+                let left = asking.deadline.left();
+                asking.left.set(ceil_secs(left));
+                if left.is_zero() {
                     asking.decide(false);
                 }
             });
