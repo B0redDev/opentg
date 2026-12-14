@@ -263,7 +263,11 @@ class Denied extends Error {}
 type Downloadable = Extract<Message['media'], FileLocation>
 
 function tool<S extends z.ZodType>(schema: S, run: (args: z.output<S>) => Promise<string>): Run {
-  return async raw => run(schema.parse(raw))
+  return async raw => {
+    const parsed = schema.safeParse(raw)
+    if (parsed.success) return run(parsed.data)
+    throw new Error(parsed.error.issues.map(issue => `${issue.path.join('.') || 'arguments'}: ${issue.message}`).join('\n'))
+  }
 }
 
 export function handlers(tg: TelegramClient, me: string, options: Options = {}): Handlers {

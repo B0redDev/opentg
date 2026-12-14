@@ -16,7 +16,8 @@ const target = {
     .string()
     .describe('Label of that chat exactly as the chats list prints it; refused when it does not match chat_id'),
 }
-const limit = (fallback: number) => z.number().int().min(1).max(200).optional().describe(`Default ${fallback}`)
+// Telegram answers at most 100 per request: more would come back cut, without a word.
+const limit = (fallback: number) => z.number().int().min(1).max(100).optional().describe(`Default ${fallback}, at most 100`)
 const markdown = z.boolean().optional().describe('Parse text as Markdown (**bold**, `code`, [link](url)); default plain')
 const date = z.iso.date().optional().describe('YYYY-MM-DD, your local time')
 // No more than the hourly ceiling of writes, which counts each message.

@@ -404,6 +404,11 @@ test('a call carries at most 30 ids or 10 files, and counts as every message it 
   await expect(forward(1)).rejects.toThrow('ceiling')
 })
 
+test('a read asks for no more than Telegram answers in one go', async () => {
+  const { run } = fake()
+  await expect(run.telegram_messages({ chat_id: 42, limit: 150 })).rejects.toThrow('Too big')
+})
+
 test('a schedule and an empty send are refused before anyone is asked; a schedule is shown as local time', async () => {
   const asked: Approval[] = []
   const { calls, run } = fake({}, { writes: 'dialog', ask: refuse(asked) })
