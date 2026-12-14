@@ -34,6 +34,16 @@ export function loadConfig(): Config {
   return Config.parse(JSON.parse(readFileSync(CONFIG, 'utf8')))
 }
 
+/**
+ * The policy a config from before 0.3.1 set, when it is stricter than `dialog`: a store that has no policy yet
+ * keeps it. A looser one is ignored, since anyone could have written it there.
+ */
+export function legacyWrites(): 'draft' | 'readonly' | undefined {
+  if (!existsSync(CONFIG)) return undefined
+  const legacy = z.object({ writes: z.enum(['draft', 'readonly']).optional().catch(undefined) })
+  return legacy.parse(JSON.parse(readFileSync(CONFIG, 'utf8'))).writes
+}
+
 export function saveConfig(config: Config): void {
   makeHome()
   writeFileSync(CONFIG, `${JSON.stringify(config, null, 2)}\n`)

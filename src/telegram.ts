@@ -1,5 +1,5 @@
 import { EventEmitter, once } from 'node:events'
-import { closeSync, fstatSync, openSync, realpathSync, statSync } from 'node:fs'
+import { closeSync, constants, fstatSync, openSync, realpathSync, statSync } from 'node:fs'
 import { appendFile, mkdir } from 'node:fs/promises'
 import { basename, isAbsolute, join } from 'node:path'
 import {
@@ -15,7 +15,7 @@ import {
 import type { z } from 'zod'
 import pkg from '../package.json'
 import { type Approval, ask as askUser, type Bubble } from './approval.ts'
-import { loadConfig, type WritePolicy } from './config.ts'
+import { legacyWrites, loadConfig, type WritePolicy } from './config.ts'
 import { DOWNLOADS, WRITES } from './paths.ts'
 import { openStore } from './store.ts'
 import { commandOf, type Tool, type ToolName, tools } from './tools.ts'
@@ -76,18 +76,22 @@ function pin(path: string): Pinned {
   if (!isAbsolute(path)) throw missing
   let fd: number
   try {
-    fd = openSync(path, 'r')
+    // Non-blocking, so that a pipe named as a file cannot hang the daemon.
+    fd = openSync(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0))
   } catch {
     throw missing
   }
-  const opened = fstatSync(fd)
-  const real = realpathSync(path)
-  const named = statSync(real)
-  if (!opened.isFile() || opened.ino !== named.ino || opened.dev !== named.dev) {
+  try {
+    const opened = fstatSync(fd)
+    const real = realpathSync(path)
+    const named = statSync(real)
+    if (!opened.isFile() || opened.ino !== named.ino || opened.dev !== named.dev)
+      throw new Error(`${path} is not a regular file, or it changed while it was opened.`)
+    return { fd, path: real, name: basename(path), size: opened.size }
+  } catch (error) {
     closeSync(fd)
-    throw new Error(`${path} is not a regular file, or it changed while it was opened.`)
+    throw error
   }
-  return { fd, path: real, name: basename(path), size: opened.size }
 }
 
 export function client(apiId: number, apiHash: string, updates = false): TelegramClient {
@@ -102,7 +106,8 @@ export function client(apiId: number, apiHash: string, updates = false): Telegra
 
 export async function connect(): Promise<Handlers> {
   const config = loadConfig()
-  const { apiId, apiHash, session, writes = 'dialog' } = await openStore(config.store).read()
+  const saved = await openStore(config.store).read()
+  const { apiId, apiHash, session, writes = legacyWrites() ?? 'dialog' } = saved
   if (!apiId || !apiHash || !session) throw new Error('Not logged in: run `opentg setup` in a terminal.')
   const tg = client(apiId, apiHash, true)
   await tg.importSession(session)
@@ -360,9 +365,9 @@ export function handlers(tg: TelegramClient, me: string, options: Options = {}):
 
     policy: async () => writes,
 
-    // Logging out cannot send anything, but it cuts the user off: the dialog policy asks first.
+    // Logging out cannot send anything, but it cuts the user off: every policy but `agent` asks first.
     logout: async () => {
-      if (writes === 'dialog') {
+      if (writes !== 'agent') {
         const request: Approval = {
           layout,
           title: 'Log opentg out of Telegram?',

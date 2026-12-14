@@ -296,6 +296,7 @@ test('a write reaches only messages of the chat it names', async () => {
   const { calls, run } = fake(elsewhere, { writes: 'dialog', ask: async request => asked.push(request) > 0 })
   await expect(run.telegram_delete({ chat_id: 42, chat_name: MARIO, message_ids: [5] })).rejects.toThrow('No message #5')
   await expect(run.telegram_react({ chat_id: 42, chat_name: MARIO, message_id: 5, emoji: '👍' })).rejects.toThrow('No message #5')
+  await expect(run.telegram_edit({ chat_id: 42, chat_name: MARIO, message_id: 5, text: 'x' })).rejects.toThrow('No message #5')
   expect([asked, calls]).toEqual([[], []])
 })
 

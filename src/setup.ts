@@ -4,7 +4,7 @@ import { renderUnicodeCompact } from 'uqr'
 import { z } from 'zod'
 import { agents } from './agents.ts'
 import { type Approval, ask as askUser } from './approval.ts'
-import { type Config, loadConfig, type StoreConfig, saveConfig, WritePolicy } from './config.ts'
+import { type Config, legacyWrites, loadConfig, type StoreConfig, saveConfig, WritePolicy } from './config.ts'
 import { CONFIG, HOME, OPEN, WINDOWS } from './paths.ts'
 import { call } from './rpc.ts'
 import { openStore, type Secrets, type Store } from './store.ts'
@@ -218,8 +218,8 @@ export async function setup(argv: string[]): Promise<void> {
   const store: StoreConfig = flags.store || !existing ? await pickStore(flags.store, flags) : existing.store
   const secrets = openStore(store)
   const saved = await secrets.read()
-  // A session saved before the policy moved into the store has the strict default.
-  const current = saved.writes ?? (saved.session ? 'dialog' : undefined)
+  // A session saved before the policy moved into the store keeps a stricter policy of its old config, else dialog.
+  const current = saved.writes ?? (saved.session ? (legacyWrites() ?? 'dialog') : undefined)
   const writes = flags.writes
     ? WritePolicy.parse(flags.writes)
     : (current ?? (process.stdin.isTTY ? pickWrites() : 'dialog'))
@@ -227,13 +227,18 @@ export async function setup(argv: string[]): Promise<void> {
     ? Window.parse(flags.window)
     : (existing?.window ?? (writes === 'dialog' && process.stdin.isTTY ? pickWindow() : 'slip'))
   if (current && LOOSENESS.indexOf(writes) > LOOSENESS.indexOf(current)) await loosen(current, writes, window)
-  saveConfig({ ...existing, store, window })
 
   const { apiId, apiHash, session } = saved
-  if (!session) await login(flags.phone, secrets, writes)
-  else if (writes !== saved.writes) {
-    if (!apiId || !apiHash) throw new Error('The saved session has no api_id: run `opentg auth logout`, then `opentg setup`.')
-    await secrets.save({ apiId, apiHash, session, writes })
+  if (!session) {
+    saveConfig({ ...existing, store, window })
+    await login(flags.phone, secrets, writes)
+  } else {
+    // The policy first: the config's change is what restarts the daemon, which must then find the new policy.
+    if (writes !== saved.writes) {
+      if (!apiId || !apiHash) throw new Error('The saved session has no api_id: run `opentg auth logout`, then `opentg setup`.')
+      await secrets.save({ apiId, apiHash, session, writes })
+    }
+    saveConfig({ ...existing, store, window })
   }
 
   const named = flags.agents?.split(',').map(name => name.trim().toLowerCase())

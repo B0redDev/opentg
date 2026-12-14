@@ -47,6 +47,7 @@ export type Window = (request: Approval, seconds: number) => Asked
 
 const SECONDS = 120
 const WIDTH = { slip: 480, chat: 420, corner: 340 }
+const LOADER = /^(LD_|DYLD_|GTK_(MODULES|PATH|EXE_PREFIX)$|GTK3_MODULES$|GIO_(MODULE_DIR|EXTRA_MODULES)$|GDK_PIXBUF_MODULE)/
 
 /**
  * macOS: a window of the system's own, without a frame. Linux: a window without browser bars from a Chromium
@@ -82,7 +83,9 @@ export const native =
   (path: string, otherwise: Window = page()): Window =>
   (request, seconds) => {
     const stdin = Buffer.from(JSON.stringify({ ...request, seconds }))
-    const window = Bun.spawn([path], { stdin, stdout: 'pipe', stderr: 'inherit' })
+    // Whoever started the daemon chose its environment: nothing in it may load code into the window.
+    const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !LOADER.test(name)))
+    const window = Bun.spawn([path], { stdin, stdout: 'pipe', stderr: 'inherit', env })
     let closed = false
     let instead: Asked | undefined
     const answer = Promise.all([new Response(window.stdout).text(), window.exited]).then(([said, code]) => {
