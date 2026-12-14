@@ -79,7 +79,11 @@ static REQUEST: LazyLock<Request> = LazyLock::new(|| {
         Some(path) => std::fs::read_to_string(path),
         None => {
             let mut input = String::new();
-            std::io::stdin().read_to_string(&mut input).map(|_| input)
+            // A request past this would only stall the window; cut, it fails to parse and denies.
+            std::io::stdin()
+                .take(1 << 20)
+                .read_to_string(&mut input)
+                .map(|_| input)
         }
     };
     let request = json
@@ -689,28 +693,30 @@ fn corner(asking: Asking) -> View {
         )
         .child(tag(move || clock(left.get())));
 
+    // What is being sent comes first: quoted messages must not push it below the fold.
     let touched = request
         .before
         .iter()
         .chain(&request.subject)
         .map(|message| message.text.as_str());
-    let everything = touched
+    let everything = std::iter::once(request.text.as_str())
         .chain(request.files.iter().map(String::as_str))
-        .chain([request.text.as_str()])
+        .chain(touched)
         .filter(|words| !words.is_empty())
         .collect::<Vec<_>>()
         .join("\n");
     let open = signal(false);
-    let more = view()
-        .mt(px(10.0))
-        .tooltip(text("Show all of it"))
-        .on_press(move || open.update(|open| *open = !*open))
-        .child(
-            text(everything)
-                .text_size(px(14.0))
-                .line_height(px(20.3))
-                .number_of_lines(move || if open.get() { 0_u32 } else { 2 }),
-        );
+    let more = scroll().flex_shrink(1.0).min_h(px(0.0)).mt(px(10.0)).child(
+        view()
+            .tooltip(text("Show all of it"))
+            .on_press(move || open.update(|open| *open = !*open))
+            .child(
+                text(everything)
+                    .text_size(px(14.0))
+                    .line_height(px(20.3))
+                    .number_of_lines(move || if open.get() { 0_u32 } else { 2 }),
+            ),
+    );
 
     let footer = view()
         .flex_row()
@@ -719,7 +725,13 @@ fn corner(asking: Asking) -> View {
         .child(deny(asking, 32.0, false))
         .child(hold(asking));
 
-    view().p(px(14.0)).child(header).child(more).child(footer)
+    view()
+        .p(px(14.0))
+        .flex_shrink(1.0)
+        .min_h(px(0.0))
+        .child(header)
+        .child(more)
+        .child(footer)
 }
 
 /// The corner's approve button: it fills while it is held down and approves once full; letting go
@@ -872,6 +884,7 @@ pub fn App() -> impl IntoElement {
                     seen.replace((shown || state.visible, keyed || state.focused));
                 }
             });
+            // Counted from a deadline on the wall clock, which keeps going while the machine sleeps.
             set_interval(Duration::from_secs(1), move || {
                 asking
                     .left
@@ -881,8 +894,9 @@ pub fn App() -> impl IntoElement {
                 }
             });
             on_key("escape", move |_| asking.decide(false));
-            on_key("mod+enter", move |_| asking.approve_by_key());
             if !corner_card {
+                // The corner approves only by holding its button, even when a click has given it the keyboard.
+                on_key("mod+enter", move |_| asking.approve_by_key());
                 // Showing only asks macOS for the keyboard, which it refuses while another app is in
                 // front; focus() takes it, as the JXA window's activateIgnoringOtherApps did.
                 set_timeout(Duration::ZERO, move || this.focus());

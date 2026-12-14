@@ -1,14 +1,15 @@
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { z } from 'zod'
-import type { StoreConfig } from './config.ts'
+import { type StoreConfig, WritePolicy } from './config.ts'
 import { HOME, makeHome } from './paths.ts'
 
-/** What a Telegram login needs; the session alone is enough to act as the user. */
+/** What a Telegram login needs, and the write policy, which travels with the session it guards. */
 export interface Secrets {
   apiId: number
   apiHash: string
   session: string
+  writes?: WritePolicy
 }
 
 export interface Store {
@@ -18,11 +19,16 @@ export interface Store {
   save(secrets: Secrets): Promise<void>
 }
 
-const Saved = z.object({ apiId: z.number().optional(), apiHash: z.string().optional(), session: z.string().optional() })
+const Saved = z.object({
+  apiId: z.number().optional(),
+  apiHash: z.string().optional(),
+  session: z.string().optional(),
+  writes: WritePolicy.optional().catch(undefined),
+})
 
 function parse(json: string | null): Partial<Secrets> {
   const saved = json ? Saved.parse(JSON.parse(json)) : {}
-  return { apiId: saved.apiId, apiHash: saved.apiHash, session: saved.session || undefined }
+  return { apiId: saved.apiId, apiHash: saved.apiHash, session: saved.session || undefined, writes: saved.writes }
 }
 
 function keychain(): Store {
@@ -86,7 +92,12 @@ function onePassword(config: Extract<StoreConfig, { kind: '1password' }>): Store
     async read() {
       const item = await getItem()
       const value = (label: string) => item?.fields.find(f => f.label === label)?.value || undefined
-      return { apiId: Number(value('api_id')) || undefined, apiHash: value('api_hash'), session: value('session') }
+      return {
+        apiId: Number(value('api_id')) || undefined,
+        apiHash: value('api_hash'),
+        session: value('session'),
+        writes: WritePolicy.optional().catch(undefined).parse(value('writes')),
+      }
     },
 
     async save(secrets) {
@@ -94,6 +105,7 @@ function onePassword(config: Extract<StoreConfig, { kind: '1password' }>): Store
         { id: 'api_id', label: 'api_id', type: 'STRING', value: String(secrets.apiId) },
         { id: 'api_hash', label: 'api_hash', type: 'CONCEALED', value: secrets.apiHash },
         { id: 'session', label: 'session', type: 'CONCEALED', value: secrets.session },
+        ...(secrets.writes ? [{ id: 'writes', label: 'writes', type: 'STRING', value: secrets.writes }] : []),
       ]
       const item = await getItem()
       if (!item) {

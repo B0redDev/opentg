@@ -1,5 +1,5 @@
 import { EventEmitter, once } from 'node:events'
-import { existsSync, statSync } from 'node:fs'
+import { closeSync, fstatSync, openSync, realpathSync, statSync } from 'node:fs'
 import { appendFile, mkdir } from 'node:fs/promises'
 import { basename, isAbsolute, join } from 'node:path'
 import {
@@ -30,7 +30,7 @@ const BURST_MS = 2000
 const RECHECK_MS = 20_000
 
 export type Run = (raw: unknown) => Promise<string>
-export type Handlers = Record<ToolName | 'status' | 'logout', Run>
+export type Handlers = Record<ToolName | 'status' | 'logout' | 'policy', Run>
 
 export interface Options {
   /** What stands between a caller and a write; see the config. */
@@ -59,6 +59,35 @@ interface Written {
   message_ids?: number[]
   from_chat_id?: number
   emoji?: string
+  replace?: boolean
+}
+
+/** A file to send, opened before the user is asked, so that what goes is what they approved. */
+interface Pinned {
+  fd: number
+  /** Where it really is, links resolved: the window shows this. */
+  path: string
+  name: string
+  size: number
+}
+
+function pin(path: string): Pinned {
+  const missing = new Error(`No file at absolute path ${path}`)
+  if (!isAbsolute(path)) throw missing
+  let fd: number
+  try {
+    fd = openSync(path, 'r')
+  } catch {
+    throw missing
+  }
+  const opened = fstatSync(fd)
+  const real = realpathSync(path)
+  const named = statSync(real)
+  if (!opened.isFile() || opened.ino !== named.ino || opened.dev !== named.dev) {
+    closeSync(fd)
+    throw new Error(`${path} is not a regular file, or it changed while it was opened.`)
+  }
+  return { fd, path: real, name: basename(path), size: opened.size }
 }
 
 export function client(apiId: number, apiHash: string, updates = false): TelegramClient {
@@ -73,7 +102,7 @@ export function client(apiId: number, apiHash: string, updates = false): Telegra
 
 export async function connect(): Promise<Handlers> {
   const config = loadConfig()
-  const { apiId, apiHash, session } = await openStore(config.store).read()
+  const { apiId, apiHash, session, writes = 'dialog' } = await openStore(config.store).read()
   if (!apiId || !apiHash || !session) throw new Error('Not logged in: run `opentg setup` in a terminal.')
   const tg = client(apiId, apiHash, true)
   await tg.importSession(session)
@@ -82,7 +111,7 @@ export async function connect(): Promise<Handlers> {
   // Access hashes live in memory only: without this pass a chat id means nothing after a restart.
   for await (const _ of tg.iterDialogs({ archived: 'keep' }));
   await tg.getContacts()
-  return handlers(tg, me.displayName, config)
+  return handlers(tg, me.displayName, { ...config, writes })
 }
 
 export function label(peer: Peer): string {
@@ -191,12 +220,20 @@ export function handlers(tg: TelegramClient, me: string, options: Options = {}):
     return actual
   }
 
+  // A write must not reach a message outside the chat it names: in private chats and basic groups ids are
+  // global, and Telegram would delete or edit whichever chat holds them.
+  const present = async (chatId: number, ids: number[]) => {
+    if (!ids.length) return
+    const found = await tg.getMessages(chatId, ids)
+    const missing = ids.filter((_, index) => !found[index])
+    if (missing.length)
+      throw new Error(`No message ${missing.map(id => `#${id}`).join(' ')} in chat ${chatId}. Nothing was done.`)
+  }
+
   // What the approval window shows for a write: the words for it and the messages it touches.
-  const describe = async (name: ToolName, args: Written): Promise<Approval> => {
-    const { chat_id, text = '', files = [], schedule, emoji } = args
+  const describe = async (name: ToolName, args: Written, files: Pinned[]): Promise<Approval> => {
+    const { chat_id, text = '', schedule, emoji } = args
     const from = args.from_chat_id ?? chat_id
-    readable(chat_id)
-    readable(from)
     const peer = await tg.getPeer(chat_id)
     const who = peer.type === 'user' && peer.isSelf ? 'Saved Messages' : peer.displayName
     const kind = { user: 'private chat', bot: 'bot', group: 'group', channel: 'channel' }[kindOf(peer)]
@@ -247,7 +284,7 @@ export function handlers(tg: TelegramClient, me: string, options: Options = {}):
       before,
       subject: touched.slice(answered.length).flat(),
       text,
-      files: files.map(path => `${basename(path)}${existsSync(path) ? `, ${size(statSync(path).size)}` : ''}`),
+      files: files.map(file => `${file.path}, ${size(file.size)}`),
       notes,
     }
   }
@@ -258,23 +295,35 @@ export function handlers(tg: TelegramClient, me: string, options: Options = {}):
   const write = <S extends z.ZodType<Written>>(
     name: ToolName,
     schema: S,
-    run: (args: z.output<S>, chat: string) => Promise<string>,
+    run: (args: z.output<S>, chat: string, files: Pinned[]) => Promise<string>,
   ): Run =>
     tool(schema, async args => {
       const spec: Tool = tools[name]
       if (writes === 'readonly') throw new Error('opentg is set to read only: nothing was done.')
       if (writes === 'draft' && name !== 'telegram_draft')
         throw new Error('opentg is set to drafts only: leave the text with `draft` and the user sends it.')
+      readable(args.chat_id)
+      if (args.from_chat_id !== undefined) readable(args.from_chat_id)
       written = written.filter(at => at > Date.now() - 3_600_000)
       if (written.length >= WRITES_PER_HOUR)
         throw new Error(`${WRITES_PER_HOUR} writes in the last hour: refused until the oldest one is an hour old.`)
       const chat = await target(args)
-      if (writes === 'dialog' && !spec.unprompted && !(await ask(await describe(name, args))))
-        throw new Error('The user did not approve it: nothing was done.')
-      const result = await run(args, chat)
-      written.push(Date.now())
-      await appendFile(WRITES, `${JSON.stringify({ at: new Date().toISOString(), tool: name, result })}\n`)
-      return result
+      const ids = [...(args.message_ids ?? []), ...(args.message_id === undefined ? [] : [args.message_id])]
+      await present(args.from_chat_id ?? args.chat_id, ids)
+      const files: Pinned[] = []
+      try {
+        for (const path of args.files ?? []) files.push(pin(path))
+        // A draft that replaces the user's own unsent text asks too: that text would be lost.
+        const prompted = !spec.unprompted || args.replace
+        if (writes === 'dialog' && prompted && !(await ask(await describe(name, args, files))))
+          throw new Error('The user did not approve it: nothing was done.')
+        const result = await run(args, chat, files)
+        written.push(Date.now())
+        await appendFile(WRITES, `${JSON.stringify({ at: new Date().toISOString(), tool: name, result })}\n`)
+        return result
+      } finally {
+        for (const file of files) closeSync(file.fd)
+      }
     })
 
   // The updates of every chat cost traffic and memory for as long as they flow: they flow only while a call waits.
@@ -309,7 +358,25 @@ export function handlers(tg: TelegramClient, me: string, options: Options = {}):
   return {
     status: async () => `Connected to Telegram as ${me}.`,
 
+    policy: async () => writes,
+
+    // Logging out cannot send anything, but it cuts the user off: the dialog policy asks first.
     logout: async () => {
+      if (writes === 'dialog') {
+        const request: Approval = {
+          layout,
+          title: 'Log opentg out of Telegram?',
+          action: 'Log out',
+          danger: true,
+          chat: { name: me, detail: 'this computer' },
+          before: [],
+          subject: [],
+          text: 'The session ends here. Logging in again needs your phone.',
+          files: [],
+          notes: [],
+        }
+        if (!(await ask(request))) throw new Error('The user did not approve it: still logged in.')
+      }
       await tg.logOut()
       return 'Logged out.'
     },
@@ -471,11 +538,9 @@ export function handlers(tg: TelegramClient, me: string, options: Options = {}):
       return `${UNTRUSTED}${text.trim().replace(/(.{1,100})(\s+|$)/g, '$1\n').trimEnd()}`
     }),
 
-    telegram_send: write('telegram_send', tools.telegram_send.input, async (args, to) => {
-      const { chat_id, text = '', files = [] } = args
+    telegram_send: write('telegram_send', tools.telegram_send.input, async (args, to, files) => {
+      const { chat_id, text = '' } = args
       if (!text && !files.length) throw new Error('Nothing to send: give text or files.')
-      for (const file of files)
-        if (!isAbsolute(file) || !(await Bun.file(file).exists())) throw new Error(`No file at absolute path ${file}`)
       const schedule = args.schedule ? new Date(args.schedule) : undefined
       if (schedule && !(schedule.getTime() > Date.now()))
         throw new Error(`schedule must be a date and time in the future, got ${args.schedule}`)
@@ -483,7 +548,7 @@ export function handlers(tg: TelegramClient, me: string, options: Options = {}):
       const params = { replyTo: args.reply_to, threadId: args.topic_id, silent: args.silent, schedule }
       const attach = args.uncompressed ? InputMedia.document : InputMedia.auto
       const medias = files.map((file, index) =>
-        attach(Bun.file(file), { fileName: basename(file), caption: index ? undefined : body }),
+        attach(Bun.file(file.fd), { fileName: file.name, caption: index ? undefined : body }),
       )
       const [single] = medias
       const sent =

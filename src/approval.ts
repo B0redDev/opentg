@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import approvePage from './approve.html.txt' with { type: 'text' }
-import { HOME, OPEN } from './paths.ts'
+import { HOME, OPEN, SELF, WINDOWS } from './paths.ts'
 import frameless from './window.js.txt' with { type: 'text' }
 
 export interface Bubble {
@@ -74,8 +74,9 @@ const show: Show = (url, layout) => {
 }
 
 /**
- * `opentg-window`, the native window: the request as JSON on its stdin, `approve` or `deny` on its stdout.
- * When it ends without a line (no GTK 4.14 or no display on Linux, a crash), `otherwise` asks instead.
+ * `opentg-window`, the native window: the request as JSON on its stdin, `approve` or `deny` on its stdout, then
+ * exit 0. Anything else is a no, a killed or crashed window included: only one the system could not start at all
+ * (exit 127, such as Linux without GTK 4.14) leaves the question to `otherwise`.
  */
 export const native =
   (path: string, otherwise: Window = page()): Window =>
@@ -84,10 +85,10 @@ export const native =
     const window = Bun.spawn([path], { stdin, stdout: 'pipe', stderr: 'inherit' })
     let closed = false
     let instead: Asked | undefined
-    const answer = new Response(window.stdout).text().then(said => {
+    const answer = Promise.all([new Response(window.stdout).text(), window.exited]).then(([said, code]) => {
       const line = said.trim()
-      if (line === 'approve' || line === 'deny') return line === 'approve'
-      if (closed) return false
+      if (code === 0 && (line === 'approve' || line === 'deny')) return line === 'approve'
+      if (closed || code !== 127) return false
       instead = otherwise(request, seconds)
       return instead.answer
     })
@@ -133,11 +134,13 @@ export const page =
     }
   }
 
-/** The native window when it is installed, next to opentg or on PATH; the page otherwise. */
+/**
+ * The native window when it is installed next to a compiled opentg; the page otherwise. Never from PATH, nor
+ * next to bun in a checkout: whoever could put a program there would answer for the user.
+ */
 function installed(): Window {
-  const beside = join(dirname(process.execPath), process.platform === 'win32' ? 'opentg-window.exe' : 'opentg-window')
-  const path = existsSync(beside) ? beside : Bun.which('opentg-window')
-  return path ? native(path) : page()
+  const beside = join(dirname(process.execPath), WINDOWS ? 'opentg-window.exe' : 'opentg-window')
+  return SELF.length === 1 && existsSync(beside) ? native(beside) : page()
 }
 
 // One window at a time: the user answers one question at a time.

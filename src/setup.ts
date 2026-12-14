@@ -3,15 +3,24 @@ import { parseArgs } from 'node:util'
 import { renderUnicodeCompact } from 'uqr'
 import { z } from 'zod'
 import { agents } from './agents.ts'
-import { type Config, loadConfig, type StoreConfig, saveConfig, type WritePolicy } from './config.ts'
+import { type Approval, ask as askUser } from './approval.ts'
+import { type Config, loadConfig, type StoreConfig, saveConfig, WritePolicy } from './config.ts'
 import { CONFIG, HOME, OPEN, WINDOWS } from './paths.ts'
 import { call } from './rpc.ts'
 import { openStore, type Secrets, type Store } from './store.ts'
 import { client } from './telegram.ts'
 
 const StoreKind = z.enum(['keychain', '1password', 'file'])
-const Writes = z.enum(['dialog', 'agent', 'draft', 'readonly'])
 const Window = z.enum(['slip', 'chat', 'corner'])
+
+const POLICIES: Record<WritePolicy, string> = {
+  dialog: 'opentg asks you in a window before a write',
+  agent: "only the agent's own prompt stands before a write",
+  draft: 'agents can only leave drafts',
+  readonly: 'agents can write nothing',
+}
+// From the strictest to the loosest: a step to the right needs the user's own yes, in the window.
+const LOOSENESS: WritePolicy[] = ['readonly', 'draft', 'dialog', 'agent']
 
 function ask(question: string, hidden = false): string {
   // Run by an agent there is no terminal: a dialog keeps the answer out of the agent's sight.
@@ -105,7 +114,11 @@ async function credentials(store: Store): Promise<Pick<Secrets, 'apiId' | 'apiHa
   return { apiId, apiHash }
 }
 
-export async function login(phone: boolean, store = openStore(loadConfig().store)): Promise<void> {
+export async function login(
+  phone: boolean,
+  store = openStore(loadConfig().store),
+  writes?: WritePolicy,
+): Promise<void> {
   const saved = await store.read()
   if (saved.session) throw new Error('Already logged in: run `opentg auth logout` first.')
   const { apiId, apiHash } =
@@ -132,17 +145,33 @@ export async function login(phone: boolean, store = openStore(loadConfig().store
           },
         },
   )
-  await store.save({ apiId, apiHash, session: await tg.exportSession() })
+  await store.save({ apiId, apiHash, session: await tg.exportSession(), writes: writes ?? saved.writes })
   await tg.destroy()
   console.log(`Logged in as ${me.displayName}. The session is in ${store.where}.`)
 }
 
 export async function logout(): Promise<void> {
   const store = openStore(loadConfig().store)
-  const { apiId, apiHash } = await store.read()
+  const { apiId, apiHash, writes } = await store.read()
   console.log(await call('logout'))
   await call('stop', {}, false)
-  if (apiId && apiHash) await store.save({ apiId, apiHash, session: '' })
+  if (apiId && apiHash) await store.save({ apiId, apiHash, session: '', writes })
+}
+
+async function loosen(from: WritePolicy, to: WritePolicy, layout: Config['window']): Promise<void> {
+  const request: Approval = {
+    layout,
+    title: `Let agents write with "${to}"?`,
+    action: 'Change',
+    danger: true,
+    chat: { name: 'opentg', detail: 'write policy' },
+    before: [],
+    subject: [],
+    text: `From now on ${POLICIES[to]}.\nUntil now ${POLICIES[from]}.`,
+    files: [],
+    notes: [],
+  }
+  if (!(await askUser(request))) throw new Error('You did not approve the change: the write policy stays as it was.')
 }
 
 export async function doctor(): Promise<void> {
@@ -155,13 +184,10 @@ export async function doctor(): Promise<void> {
   const status = await call('status', {}, false).catch(() => null)
   check(status !== null, status ?? 'Daemon running and logged in', '`opentg setup` logs in; any command starts the daemon')
 
-  const policy = {
-    dialog: `opentg asks you in a window (${config.window}) before a write`,
-    agent: "only the agent's own prompt stands before a write",
-    draft: 'agents can only leave drafts',
-    readonly: 'agents can write nothing',
-  }[config.writes]
-  check(true, `Writes: ${policy}`, '')
+  const writes = status === null ? null : await call('policy', {}, false).catch(() => null)
+  const policy = WritePolicy.safeParse(writes).data
+  const shown = policy === 'dialog' ? `${POLICIES.dialog} (${config.window})` : policy && POLICIES[policy]
+  check(true, `Writes: ${shown ?? 'shown once the daemon runs'}`, '')
   const transcriber = config.transcribe ?? (Bun.which('hex') ? 'hex transcribe' : null)
   check(transcriber !== null, `Transcription with \`${transcriber}\``, `set "transcribe" in ${CONFIG} to a speech-to-text command`)
 
@@ -190,17 +216,25 @@ export async function setup(argv: string[]): Promise<void> {
   })
   const existing = existsSync(CONFIG) ? loadConfig() : undefined
   const store: StoreConfig = flags.store || !existing ? await pickStore(flags.store, flags) : existing.store
+  const secrets = openStore(store)
+  const saved = await secrets.read()
+  // A session saved before the policy moved into the store has the strict default.
+  const current = saved.writes ?? (saved.session ? 'dialog' : undefined)
   const writes = flags.writes
-    ? Writes.parse(flags.writes)
-    : (existing?.writes ?? (process.stdin.isTTY ? pickWrites() : 'dialog'))
+    ? WritePolicy.parse(flags.writes)
+    : (current ?? (process.stdin.isTTY ? pickWrites() : 'dialog'))
   const window = flags.window
     ? Window.parse(flags.window)
     : (existing?.window ?? (writes === 'dialog' && process.stdin.isTTY ? pickWindow() : 'slip'))
-  const config: Config = { ...existing, store, writes, window }
-  saveConfig(config)
+  if (current && LOOSENESS.indexOf(writes) > LOOSENESS.indexOf(current)) await loosen(current, writes, window)
+  saveConfig({ ...existing, store, window })
 
-  const secrets = openStore(config.store)
-  if (!(await secrets.read()).session) await login(flags.phone, secrets)
+  const { apiId, apiHash, session } = saved
+  if (!session) await login(flags.phone, secrets, writes)
+  else if (writes !== saved.writes) {
+    if (!apiId || !apiHash) throw new Error('The saved session has no api_id: run `opentg auth logout`, then `opentg setup`.')
+    await secrets.save({ apiId, apiHash, session, writes })
+  }
 
   const named = flags.agents?.split(',').map(name => name.trim().toLowerCase())
   for (const agent of agents()) {

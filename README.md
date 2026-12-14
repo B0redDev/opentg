@@ -72,7 +72,9 @@ A daemon holds the session in memory, so commands answer at once; it starts on t
 
 ## Who approves a write
 
-You choose at setup, and change it later with `opentg setup --writes <policy>`:
+You choose at setup, and change it later with `opentg setup --writes <policy>`. A change towards fewer checks
+(`readonly` → `draft` → `dialog` → `agent`) opens the window and waits for your yes, so an agent cannot loosen it
+for itself:
 
 | Policy | Before a message goes out as you |
 | --- | --- |
@@ -81,8 +83,14 @@ You choose at setup, and change it later with `opentg setup --writes <policy>`:
 | `draft` | nothing is ever sent: agents can only leave drafts |
 | `readonly` | agents write nothing |
 
-The policy lives in the daemon, so it holds for anything that talks to it: a script, an MCP client, an agent that
-found a way around its own prompt.
+The policy is kept with the session, not in the config file, and the daemon applies it, so it holds for anything
+that talks to it: a script, an MCP client, an agent that found a way around its own prompt.
+
+Only `dialog` holds against an agent that tries to get around you. Under `agent`, the rules opentg adds match the
+command as typed: an agent that runs opentg some other way (another path, `bun src/cli.ts`, its socket) meets no
+prompt. And no policy holds against an agent that can rewrite your files: one that replaces the installed `opentg`
+or `opentg-window`, or reads the session out of where it is kept, is past what a program running as you can
+stop. Run such agents as another user, or in a sandbox.
 
 The window comes in three layouts, `opentg setup --window slip|chat|corner`:
 
@@ -96,14 +104,19 @@ The window comes in three layouts, `opentg setup --window slip|chat|corner`:
 <img src="docs/corner.webp" alt="The corner card over an editor, its hold-to-send button half filled" width="820">
 
 Closing the window is a no, and so are two minutes without an answer. The window is `opentg-window`, a native program
-installed next to `opentg`; on Linux it needs GTK 4.14 or later (Ubuntu 24.04, Fedora 40 and newer). Where it cannot
-open, opentg shows the same window as a page: on macOS in a window without a frame, on Linux in a Chromium app window
-when a Chromium browser is installed, in a tab of your browser otherwise, as on Windows.
+installed next to `opentg`, and only there: never from your PATH. A window that crashes or is killed is a no too. On
+Linux it needs GTK 4.14 or later (Ubuntu 24.04, Fedora 40 and newer); where it cannot start at all, and when opentg
+runs from a checkout, opentg shows the same window as a page: on macOS in a window without a frame, on Linux in a
+Chromium app window when a Chromium browser is installed, in a tab of your browser otherwise.
+
+The window shows a file by where it really is, links resolved, and opentg opens it before asking, so what goes is
+the file you approved. Logging out asks too.
 
 Whatever the policy:
 
 - a write names its chat twice, by id and by name, and is refused when the two disagree;
-- the chat where Telegram sends login codes can't be read;
+- a write that names messages acts only on messages of that chat;
+- the chat where Telegram sends login codes can't be read or written to;
 - every write is logged, and more than 30 in an hour are refused.
 
 ## Agents
