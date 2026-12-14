@@ -7,6 +7,7 @@ import { call } from './rpc.ts'
 import { doctor, login, logout, setup } from './setup.ts'
 import { connect } from './telegram.ts'
 import { commandOf, type Tool, toolList } from './tools.ts'
+import { writes } from './writes.ts'
 
 const summary = ([name, tool]: [string, Tool]) =>
   `  opentg ${commandOf(name).padEnd(11)}${tool.description.split(/[:.]/)[0]}`
@@ -21,6 +22,7 @@ Setup
                          --window slip|chat|corner (how the approval window looks)
                          --agents omp,claude,codex|none    --phone (log in without a QR code)
   opentg doctor        check that everything is in place, and say how to fix what is not
+  opentg writes        what was written as you, newest last (--since, --status, --chat-id, --limit)
   opentg auth login    log in by QR code (--phone: by phone number and code)
   opentg auth status   who the daemon is connected as
   opentg auth logout   end the Telegram session and forget it
@@ -57,6 +59,7 @@ const commands: Record<string, (() => Promise<void>) | undefined> = {
   'auth status': async () => console.log(await call('status', {}, false)),
   'daemon stop': async () => console.log(await call('stop', {}, false)),
   daemon: () => serve(connect),
+  writes: async () => console.log(writes(process.argv.slice(3))),
   '--version': async () => console.log(pkg.version),
   ...Object.fromEntries(toolList.map(([name, tool]) => [commandOf(name), () => run(name, tool)])),
 }
