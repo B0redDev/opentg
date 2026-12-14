@@ -117,7 +117,9 @@ Whatever the policy:
 - a write names its chat twice, by id and by name, and is refused when the two disagree;
 - a write that names messages acts only on messages of that chat;
 - the chat where Telegram sends login codes can't be read or written to;
-- every write is logged, and more than 30 in an hour are refused.
+- every write is logged when it is tried and when it is sent, denied or fails, and more than 30 messages in an hour
+  are refused;
+- one write touches at most 100 messages or 10 files, and a scheduled send takes a local `YYYY-MM-DDTHH:MM`.
 
 ## Agents
 
@@ -133,13 +135,15 @@ Whoever has the session can act as you, so it never sits in a plain config file 
 - `1password`: an item in a vault, through the `op` command (`--vault`, `--item`, `--account`);
 - `file`: a file only you can read, for machines with neither.
 
+`opentg setup --store <kind>` moves the session to another store and clears it from the old one.
 `opentg auth logout` ends the Telegram session and forgets it.
 
 ## Voice messages
 
 `transcribe` runs a speech-to-text command of yours on the audio file and prints what it says. It uses
 [Hex](https://github.com/anomalyco/hex) when installed; set `"transcribe"` in the config to any command that takes an
-audio file as its last argument.
+audio file as its last argument (quote arguments that hold spaces). It gets five minutes per message.
+Downloads go to `~/Downloads/opentg`, up to 1 GB a file.
 
 ## Development
 
