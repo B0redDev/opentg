@@ -4,6 +4,7 @@ import { dirname, join } from 'node:path'
 import { z } from 'zod'
 import ompApproval from '../agent/omp-approval.ts.txt' with { type: 'text' }
 import skill from '../agent/SKILL.md' with { type: 'text' }
+import { launcher } from './paths.ts'
 import { commandOf, toolList } from './tools.ts'
 
 /** The commands an agent may run only after the user said yes. */
@@ -13,6 +14,8 @@ export interface Agent {
   /** What `--agents` calls it. */
   id: string
   name: string
+  /** What a wired agent does, after its name: "… asks you before every write". */
+  does: string
   found(): boolean
   /** Makes the agent ask before every gated command, and teaches it the CLI. */
   install(): Promise<void>
@@ -90,6 +93,7 @@ function omp(home: string, config: OmpConfig): Agent {
   return {
     id: 'omp',
     name: 'omp',
+    does: 'asks you before every write, and has the opentg skill',
     found: () => Bun.which('omp') !== null,
     async install() {
       place(files)
@@ -135,6 +139,7 @@ function claude(home: string): Agent {
   return {
     id: 'claude',
     name: 'Claude Code',
+    does: 'asks you before every write, and has the opentg skill',
     found: () => Bun.which('claude') !== null,
     async install() {
       place(files)
@@ -161,6 +166,7 @@ function codex(home: string): Agent {
   return {
     id: 'codex',
     name: 'Codex',
+    does: 'asks you before every write, and has the opentg skill',
     found: () => Bun.which('codex') !== null,
     async install() {
       place(files)
@@ -176,8 +182,51 @@ function codex(home: string): Agent {
   }
 }
 
+const McpConfig = z.looseObject({ mcpServers: z.record(z.string(), z.unknown()).default({}) })
+
+// The server is named `telegram`: omp's approval extension matches `mcp__telegram_`.
+function mcpClient(id: string, name: string, dir: string): Agent {
+  const file = join(dir, id === 'cursor' ? 'mcp.json' : 'claude_desktop_config.json')
+  const read = () => McpConfig.parse(existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : {})
+  const [command = '', ...args] = launcher()
+  const wanted = { command, args: [...args, 'mcp'] }
+  const wired = () => {
+    const entry = z.looseObject({ command: z.string(), args: z.array(z.string()) }).safeParse(read().mcpServers.telegram)
+    return entry.success && entry.data.command === wanted.command && entry.data.args.join(' ') === wanted.args.join(' ')
+  }
+  return {
+    id,
+    name,
+    does: "runs opentg's MCP server; opentg shows its writes in its window",
+    found: () => existsSync(dir),
+    async install() {
+      if (wired()) return
+      const current = read()
+      // GUI apps start servers with a minimal PATH, where the daemon would not find `op` or `hex`.
+      current.mcpServers.telegram = { ...wanted, env: { PATH: process.env.PATH ?? '' } }
+      put(file, `${JSON.stringify(current, null, 2)}\n`)
+    },
+    async missing() {
+      return wired() ? [] : [`a "telegram" server in ${file}`]
+    },
+  }
+}
+
+const claudeDesktop = (home: string) =>
+  process.platform === 'darwin'
+    ? join(home, 'Library/Application Support/Claude')
+    : process.platform === 'win32'
+      ? join(home, 'AppData/Roaming/Claude')
+      : join(home, '.config/Claude')
+
 export function agents(home = homedir(), config: OmpConfig = ompConfig): Agent[] {
-  return [omp(home, config), claude(home), codex(home)]
+  return [
+    omp(home, config),
+    claude(home),
+    codex(home),
+    mcpClient('claude-desktop', 'Claude Desktop', claudeDesktop(home)),
+    mcpClient('cursor', 'Cursor', join(home, '.cursor')),
+  ]
 }
 
 /** The agents a `--agents` list names: exact ids, or `none` alone. */

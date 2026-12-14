@@ -206,7 +206,7 @@ export async function doctor(): Promise<void> {
 
   for (const agent of agents().filter(a => a.found())) {
     const missing = await agent.missing()
-    check(!missing.length, `${agent.name} asks before every write and knows the CLI`, `\`opentg setup\` wires it (${missing.join(', ')})`)
+    check(!missing.length, `${agent.name} ${agent.does}`, `\`opentg setup\` wires it (${missing.join(', ')})`)
   }
 
   for (const { ok, what, fix } of checks) console.log(ok ? `✓ ${what}` : `✗ ${what}\n    ${fix}`)
@@ -280,7 +280,7 @@ export async function setup(argv: string[]): Promise<void> {
 
   for (const agent of wiring ?? agents().filter(a => a.found())) {
     await agent.install()
-    console.log(`${agent.name} now asks you before every write, and has the opentg skill.`)
+    console.log(`${agent.name} now ${agent.does}.`)
   }
 
   // The first call starts the daemon, which reads the session from where it is kept.
