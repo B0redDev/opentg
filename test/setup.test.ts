@@ -99,12 +99,16 @@ test("Cursor gets opentg's MCP server next to the ones it has, once", async () =
   expect(mcpServers.codegraph).toEqual({ command: 'codegraph' })
   expect(mcpServers.telegram.args.at(-1)).toBe('mcp')
   expect(isAbsolute(mcpServers.telegram.command)).toBe(true)
-  expect(mcpServers.telegram.env.PATH).toBe(process.env.PATH ?? '')
+  expect(mcpServers.telegram.env).toEqual({ PATH: process.env.PATH ?? '', OPENTG_HOME: HOME })
   expect(backups(join(home, '.cursor'), 'mcp.json')).toHaveLength(1)
   expect(await cursor.missing()).toEqual([])
-  mcpServers.telegram.command = '/nope'
-  writeFileSync(file, JSON.stringify({ mcpServers }))
-  expect(await cursor.missing()).not.toEqual([])
+  const stale = { command: '/nope' }
+  const elsewhere = { env: { ...mcpServers.telegram.env, OPENTG_HOME: join(home, 'other-profile') } }
+  const joined = { args: [mcpServers.telegram.args.join(' ')] }
+  for (const change of [stale, elsewhere, joined]) {
+    writeFileSync(file, JSON.stringify({ mcpServers: { telegram: { ...mcpServers.telegram, ...change } } }))
+    expect(await cursor.missing()).not.toEqual([])
+  }
 })
 
 test('Claude Desktop is found by its folder, and gets its config file there', async () => {

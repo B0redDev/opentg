@@ -4,7 +4,7 @@ import { dirname, join } from 'node:path'
 import { z } from 'zod'
 import ompApproval from '../agent/omp-approval.ts.txt' with { type: 'text' }
 import skill from '../agent/SKILL.md' with { type: 'text' }
-import { launcher } from './paths.ts'
+import { HOME, launcher } from './paths.ts'
 import { commandOf, toolList } from './tools.ts'
 
 /** The commands an agent may run only after the user said yes. */
@@ -191,8 +191,15 @@ function mcpClient(id: string, name: string, dir: string): Agent {
   const [command = '', ...args] = launcher()
   const wanted = { command, args: [...args, 'mcp'] }
   const wired = () => {
-    const entry = z.looseObject({ command: z.string(), args: z.array(z.string()) }).safeParse(read().mcpServers.telegram)
-    return entry.success && entry.data.command === wanted.command && entry.data.args.join(' ') === wanted.args.join(' ')
+    const entry = z
+      .looseObject({ command: z.string(), args: z.array(z.string()), env: z.looseObject({ OPENTG_HOME: z.string() }) })
+      .safeParse(read().mcpServers.telegram)
+    return (
+      entry.success &&
+      entry.data.command === wanted.command &&
+      JSON.stringify(entry.data.args) === JSON.stringify(wanted.args) &&
+      entry.data.env.OPENTG_HOME === HOME
+    )
   }
   return {
     id,
@@ -202,8 +209,9 @@ function mcpClient(id: string, name: string, dir: string): Agent {
     async install() {
       if (wired()) return
       const current = read()
-      // GUI apps start servers with a minimal PATH, where the daemon would not find `op` or `hex`.
-      current.mcpServers.telegram = { ...wanted, env: { PATH: process.env.PATH ?? '' } }
+      // A GUI app starts servers with a minimal PATH, where the daemon would not find `op` or `hex`, and without
+      // the terminal's environment, so the profile travels in the entry.
+      current.mcpServers.telegram = { ...wanted, env: { PATH: process.env.PATH ?? '', OPENTG_HOME: HOME } }
       put(file, `${JSON.stringify(current, null, 2)}\n`)
     },
     async missing() {
@@ -216,7 +224,7 @@ const claudeDesktop = (home: string) =>
   process.platform === 'darwin'
     ? join(home, 'Library/Application Support/Claude')
     : process.platform === 'win32'
-      ? join(home, 'AppData/Roaming/Claude')
+      ? join(home === homedir() && process.env.APPDATA ? process.env.APPDATA : join(home, 'AppData/Roaming'), 'Claude')
       : join(home, '.config/Claude')
 
 export function agents(home = homedir(), config: OmpConfig = ompConfig): Agent[] {
