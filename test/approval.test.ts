@@ -1,8 +1,8 @@
-import { expect, test } from 'bun:test'
+import { expect, spyOn, test } from 'bun:test'
 import { chmodSync, mkdtempSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { type Approval, ask, native, page, type Show, type Window } from '../src/approval.ts'
+import { type Approval, ask, calls, native, page, type Show, type Window } from '../src/approval.ts'
 import { WINDOWS } from '../src/paths.ts'
 
 const request: Approval = {
@@ -72,16 +72,18 @@ test('a second write waits for the answer to the first', async () => {
 })
 
 // The fake windows are shell scripts.
+const dir = mkdtempSync(join(tmpdir(), 'opentg-window-'))
+const script = (name: string, body: string) => {
+  const path = join(dir, name)
+  writeFileSync(path, `#!/bin/sh\n${body}\n`)
+  chmodSync(path, 0o755)
+  return path
+}
+
 test.skipIf(WINDOWS)('the native window gets the request on its stdin; only one that cannot start leaves the question to the page', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'opentg-window-'))
   let instead = 0
   const page: Window = () => ({ answer: Promise.resolve(++instead > 0), close() {} })
-  const fake = (name: string, script: string) => {
-    const path = join(dir, name)
-    writeFileSync(path, `#!/bin/sh\n${script}\n`)
-    chmodSync(path, 0o755)
-    return native(path, page)
-  }
+  const fake = (name: string, body: string) => native(script(name, body), page)
   const reads = fake('reads', `grep -q '"seconds":120' && echo approve || echo deny`)
   expect(await ask(request, reads, never)).toBe(true)
   expect(await ask(request, fake('denies', 'echo deny'), never)).toBe(false)
@@ -100,4 +102,51 @@ test.skipIf(WINDOWS)('the native window gets the request on its stdin; only one 
   waiting.close()
   expect(await waiting.answer).toBe(false)
   expect(instead).toBe(1)
+})
+
+test.skipIf(WINDOWS)('a window that answers and then hangs is a no once its grace is over, not after the two minutes', async () => {
+  const hangs = native(script('hangs', 'echo approve; exec sleep 30'), undefined, 200)
+  expect(await ask(request, hangs, never)).toBe(false)
+  // A deny needs no exit to be believed.
+  expect(await ask(request, native(script('denies-hanging', 'echo deny; exec sleep 30'), undefined, 200), never)).toBe(false)
+  // The answer without a newline and an exit 0 is the same answer.
+  expect(await ask(request, native(script('bare', 'printf approve')), never)).toBe(true)
+})
+
+test.skipIf(WINDOWS)('a window that talks too much is a no, with its output cut short', async () => {
+  const flood = "head -c 200000 /dev/zero | tr '\\0' x"
+  const log = spyOn(console, 'error').mockImplementation(() => {})
+  try {
+    for (const body of [flood, `echo approve; ${flood}`, `${flood}; echo; echo approve`])
+      expect(await ask(request, native(script('floods', body)), never)).toBe(false)
+  } finally {
+    log.mockRestore()
+  }
+})
+
+test.skipIf(WINDOWS)('what the window says on stderr is read and cut, not passed on', async () => {
+  const log = spyOn(console, 'error').mockImplementation(() => {})
+  try {
+    // More than a pipe holds: a daemon that did not read it would wait for the window, and the window for it.
+    const noisy = "head -c 300000 /dev/zero | tr '\\0' e >&2"
+    expect(await ask(request, native(script('noisy', `${noisy}; echo approve`)), never)).toBe(true)
+    expect(log).not.toHaveBeenCalled()
+    expect(await ask(request, native(script('crashes', `echo boom >&2; ${noisy}; exit 1`)), never)).toBe(false)
+    expect(log).toHaveBeenCalledTimes(1)
+    const [message] = log.mock.calls[0] ?? []
+    expect(message).toStartWith('opentg-window: boom\neeee')
+    expect(String(message).length).toBeLessThan(1100)
+  } finally {
+    log.mockRestore()
+  }
+})
+
+test('a write given up on is not shown to the user', async () => {
+  let shown = 0
+  const window: Window = () => {
+    shown++
+    return { answer: new Promise(() => {}), close() {} }
+  }
+  expect(await calls.run(AbortSignal.abort(), () => ask(request, window))).toBe(false)
+  expect(shown).toBe(0)
 })

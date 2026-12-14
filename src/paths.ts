@@ -1,5 +1,5 @@
-import { existsSync, mkdirSync, readdirSync, statSync } from 'node:fs'
-import { homedir } from 'node:os'
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { homedir, userInfo } from 'node:os'
 import { join } from 'node:path'
 
 // Set by the release build; a checkout has none.
@@ -32,23 +32,57 @@ $rule = New-Object System.Security.AccessControl.FileSystemAccessRule($me, 'Full
 $list.AddAccessRule($rule)
 (Get-Item -LiteralPath $env:OPENTG_KEEP -Force).SetAccessControl($list)`
 
+// By absolute path: whatever PATH holds is not what decides who may read the folder.
+const SYSTEM = join(process.env.SystemRoot ?? 'C:\\Windows', 'System32')
+const OWNER = ':(OI)(CI)(F)'
+
+/** Whether the folder's access list is one entry, full control of the user running this, inherited by what is in it. */
+function ownerOnly(): boolean {
+  const done = Bun.spawnSync([join(SYSTEM, 'icacls.exe'), HOME], { windowsHide: true, timeout: 10_000 })
+  if (done.exitCode !== 0) return false
+  const entries = done.stdout.toString().replace(HOME, '').split('\n').filter(line => line.includes(':('))
+  const entry = entries[0]?.trim() ?? ''
+  // The name only: the domain in front of it is the machine's or the network's, and icacls does not print the SID.
+  const account = entry.slice(0, -OWNER.length).split('\\').pop()?.toLowerCase()
+  return entries.length === 1 && entry.endsWith(OWNER) && account === userInfo().username.toLowerCase()
+}
+
+let kept = false
+
 /** Makes HOME, for this user alone: mode 700, and on Windows, which has no modes, an access list of that one user. */
 export function makeHome(): void {
   mkdirSync(HOME, { recursive: true, mode: 0o700 })
-  if (!WINDOWS) return
-  // Checked each time, as a folder made earlier has the list it was made with: icacls answers in milliseconds, and
-  // PowerShell, which takes a second, runs only until the list is one entry of the folder's own.
-  const list = Bun.spawnSync(['icacls', HOME], { windowsHide: true }).stdout.toString()
-  if (list.match(/:\(/g)?.length === 1 && list.includes(':(OI)(CI)(F)')) return
-  // The path goes by the environment, not in the script.
-  // ponytail: a folder another user owns can be given back its old list by them; check the owner if that matters.
-  const done = Bun.spawnSync(['powershell', '-NoProfile', '-NonInteractive', '-Command', OWNER_ONLY], {
-    env: { ...process.env, OPENTG_KEEP: HOME },
-    windowsHide: true,
-  })
-  if (done.exitCode === 0) return
-  const why = (done.stdout.toString() + done.stderr.toString()).trim()
-  throw new Error(`Could not keep ${HOME} to you alone, so nothing is stored there: ${why}`)
+  if (!WINDOWS) {
+    // The mode above is for a folder it makes: one that was there before keeps the one it had.
+    if ((statSync(HOME).mode & 0o777) !== 0o700) chmodSync(HOME, 0o700)
+    return
+  }
+  // PowerShell takes a second: once the list is right, this run need not look again.
+  if (kept) return
+  if (!ownerOnly()) {
+    // The path goes by the environment, not in the script.
+    const done = Bun.spawnSync(
+      [join(SYSTEM, 'WindowsPowerShell/v1.0/powershell.exe'), '-NoProfile', '-NonInteractive', '-Command', OWNER_ONLY],
+      { env: { ...process.env, OPENTG_KEEP: HOME }, windowsHide: true, timeout: 30_000 },
+    )
+    if (done.exitCode !== 0) {
+      const why = (done.stdout.toString() + done.stderr.toString()).trim() || 'it took too long'
+      throw new Error(`Could not keep ${HOME} to you alone, so nothing is stored there: ${why}`)
+    }
+  }
+  kept = true
+}
+
+/** Writes a file only the user can read, all of it or none: a reader never finds half of it. */
+export function writePrivate(path: string, data: string): void {
+  makeHome()
+  const temp = `${path}.${process.pid}.tmp`
+  try {
+    writeFileSync(temp, data, { mode: 0o600, flag: 'wx' })
+    renameSync(temp, path)
+  } finally {
+    rmSync(temp, { force: true })
+  }
 }
 
 /** The command that opens an address in the user's browser. */
@@ -59,9 +93,14 @@ export const SELF = /^(\/\$bunfs\/|B:[\\/]~BUN[\\/])/.test(Bun.main) ? [process.
 
 /** Changes whenever the code or the config does: a daemon started before the change runs a stale one. */
 export function build(): string {
-  const config = existsSync(CONFIG) ? statSync(CONFIG).mtimeMs : 0
-  if (typeof OPENTG_BUILD === 'string') return `${OPENTG_BUILD}:${config}`
-  const sources = readdirSync(import.meta.dir).map(file => join(import.meta.dir, file))
-  const files = [...sources, join(import.meta.dir, '../bun.lock')]
-  return `${Math.max(...files.map(file => statSync(file).mtimeMs))}:${config}`
+  const hash = new Bun.CryptoHasher('sha1')
+  const add = (file: string) => {
+    if (existsSync(file)) hash.update(readFileSync(file))
+  }
+  add(CONFIG)
+  if (typeof OPENTG_BUILD === 'string') return `${OPENTG_BUILD}:${hash.digest('hex')}`
+  // The content, not the modification time: a file put back as it was, or copied with its date, still changed.
+  for (const file of readdirSync(import.meta.dir).sort()) add(join(import.meta.dir, file))
+  add(join(import.meta.dir, '../bun.lock'))
+  return hash.digest('hex')
 }

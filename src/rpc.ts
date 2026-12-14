@@ -1,17 +1,34 @@
 import { spawn } from 'node:child_process'
 import { openSync } from 'node:fs'
+import { z } from 'zod'
 import { build, LOG, makeHome, SELF, SOCKET } from './paths.ts'
 
+/** The most a request may carry, in bytes. */
+export const BODY = 1 << 20
+/** The longest a call may take: a `wait` of 280 seconds, or a write after the two minutes of its window, queued behind another. */
+export const CALL_LIMIT = 10 * 60_000
+/** What a daemon that is up answers a ping or a stop within. */
+const QUICK = 5_000
+const START = 30_000
+
+const Reply = z.object({ ok: z.string().optional(), error: z.string().optional() })
+
 async function post(tool: string, args: unknown): Promise<string> {
+  const body = JSON.stringify({ tool, args })
+  if (Buffer.byteLength(body) > BODY) throw new Error(`Too much to send in one call: the limit is ${BODY} bytes.`)
+  const quick = tool === 'ping' || tool === 'stop'
   const response = await fetch('http://tg/', {
     unix: SOCKET,
     method: 'POST',
-    body: JSON.stringify({ tool, args }),
+    body,
+    // The daemon gives up on a call by itself at CALL_LIMIT; this is for a daemon that does not answer at all.
+    signal: AbortSignal.timeout(quick ? QUICK : CALL_LIMIT + QUICK),
     timeout: false,
   })
-  const { ok, error } = (await response.json()) as { ok?: string; error?: string }
-  if (error !== undefined) throw new Error(error)
-  return ok ?? ''
+  const reply = Reply.safeParse(await response.json().catch(() => null))
+  if (!reply.success) throw new Error(`The opentg daemon answered ${response.status}.`)
+  if (reply.data.error !== undefined) throw new Error(reply.data.error)
+  return reply.data.ok ?? ''
 }
 
 /** The build of the running daemon, or null when none answers. */
@@ -40,9 +57,11 @@ async function start(): Promise<void> {
   daemon.once('exit', () => {
     exited = true
   })
-  while (!(await up())) {
-    if (exited) throw new Error(`The opentg daemon did not start, see ${LOG}`)
-    await Bun.sleep(100)
+  // Another start may have won: the daemon of this one then ends, and the winner's answers.
+  for (const began = Date.now(); ; await Bun.sleep(100)) {
+    const gone = exited
+    if (await up()) return
+    if (gone || Date.now() - began > START) throw new Error(`The opentg daemon did not start, see ${LOG}`)
   }
 }
 
@@ -51,8 +70,9 @@ export async function call(tool: string, args: unknown = {}, autostart = true): 
   const stamp = await running()
   if (stamp === null && !autostart) throw new Error('The opentg daemon is not running.')
   if (autostart && stamp !== build()) {
-    // A daemon runs the code it was started from: one older than the code on disk is replaced.
-    if (stamp !== null) await post('stop', {}).catch(() => {})
+    // A daemon runs the code it was started from: one older than the code on disk is replaced, unless another call
+    // already did, which the daemon sees from the stamp it is told.
+    if (stamp !== null) await post('stop', { build: stamp }).catch(() => {})
     await start()
   }
   return post(tool, args)
