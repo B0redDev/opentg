@@ -2,12 +2,12 @@ import { existsSync } from 'node:fs'
 import { parseArgs } from 'node:util'
 import { renderUnicodeCompact } from 'uqr'
 import { z } from 'zod'
-import { agents } from './agents.ts'
+import { agents, named } from './agents.ts'
 import { type Approval, ask as askUser } from './approval.ts'
 import { type Config, legacyWrites, loadConfig, type StoreConfig, saveConfig, WritePolicy } from './config.ts'
 import { CONFIG, HOME, OPEN, WINDOWS } from './paths.ts'
 import { call } from './rpc.ts'
-import { openStore, type Secrets, type Store } from './store.ts'
+import { forget, openStore, type Secrets, type Store } from './store.ts'
 import { client } from './telegram.ts'
 
 const StoreKind = z.enum(['keychain', '1password', 'file'])
@@ -51,12 +51,16 @@ function ask(question: string, hidden = false): string {
 }
 
 /** Lets the user pick one of a few options; the first is the recommended one and what Enter takes. */
-function choose<T>(question: string, options: { value: T; label: string }[]): T {
+export function choose<T>(question: string, options: { value: T; label: string }[]): T {
   console.log(`\n${question}`)
   options.forEach((option, index) => console.log(`  ${index + 1}. ${option.label}`))
-  const picked = options[Number(prompt('Choice [1]:') || 1) - 1] ?? options[0]
-  if (!picked) throw new Error('Nothing to choose from.')
-  return picked.value
+  for (;;) {
+    // Bun's prompt answers null for an empty line as well as for the end of input.
+    const answer = (prompt('Choice [1]:') ?? '').trim()
+    const picked = options[answer === '' ? 0 : /^\d+$/.test(answer) ? Number(answer) - 1 : -1]
+    if (picked) return picked.value
+    console.log(`Type a number from 1 to ${options.length}, or press Enter for 1.`)
+  }
 }
 
 async function keychainWorks(): Promise<boolean> {
@@ -136,7 +140,7 @@ export async function login(
       ? {
           ...twoStep,
           phone: () => ask('Phone number with country code, like +39 333 1234567:'),
-          code: () => ask('Code Telegram just sent you:'),
+          code: () => ask('Code Telegram just sent you:', true),
         }
       : {
           ...twoStep,
@@ -155,9 +159,15 @@ export async function login(
 export async function logout(): Promise<void> {
   const store = openStore(loadConfig().store)
   const { apiId, apiHash, writes } = await store.read()
-  console.log(await call('logout'))
-  await call('stop', {}, false)
+  // A session Telegram already ended (Settings, Devices) keeps the daemon from starting: forgetting it must not need it.
+  const done = await call('logout').catch(error => {
+    if (!/Telegram API error 401/.test(String(error))) throw error
+    return 'Telegram had already ended the session.'
+  })
+  console.log(done)
+  // Before the daemon stops, which may be gone already: whatever happens next, `login` finds no session.
   if (apiId && apiHash) await store.save({ apiId, apiHash, session: '', writes })
+  await call('stop', {}, false).catch(() => {})
 }
 
 async function loosen(from: WritePolicy, to: WritePolicy, layout: Config['window']): Promise<void> {
@@ -191,7 +201,8 @@ export async function doctor(): Promise<void> {
   const shown = policy === 'dialog' ? `${POLICIES.dialog} (${config.window})` : policy && POLICIES[policy]
   check(true, `Writes: ${shown ?? 'shown once the daemon runs'}`, '')
   const transcriber = config.transcribe ?? (Bun.which('hex') ? 'hex transcribe' : null)
-  check(transcriber !== null, `Transcription with \`${transcriber}\``, `set "transcribe" in ${CONFIG} to a speech-to-text command`)
+  const heard = transcriber ? `Transcription with \`${transcriber}\`` : 'No speech-to-text command for voice messages'
+  check(transcriber !== null, heard, `set "transcribe" in ${CONFIG} to a speech-to-text command`)
 
   for (const agent of agents().filter(a => a.found())) {
     const missing = await agent.missing()
@@ -216,10 +227,22 @@ export async function setup(argv: string[]): Promise<void> {
       phone: { type: 'boolean', default: false },
     },
   })
+  // Before anything is done: a typo here must not leave a setup half made.
+  const wiring = flags.agents === undefined ? undefined : named(flags.agents)
   const existing = existsSync(CONFIG) ? loadConfig() : undefined
   const store: StoreConfig = flags.store || !existing ? await pickStore(flags.store, flags) : existing.store
   const secrets = openStore(store)
-  const saved = await secrets.read()
+  let saved = await secrets.read()
+  // A new store takes the session along, so the login is not asked again; the old one forgets it once the new holds it.
+  const previous = existing && openStore(existing.store)
+  let from: Store | undefined
+  if (previous && previous.where !== secrets.where && !saved.session) {
+    const old = await previous.read()
+    if (old.apiId && old.apiHash && old.session) {
+      saved = old
+      from = previous
+    }
+  }
   // A store without a policy keeps a stricter one of a config from before 0.3.1; one with a session, else dialog.
   const current = saved.writes ?? legacyWrites() ?? (saved.session ? 'dialog' : undefined)
   const writes = flags.writes
@@ -236,17 +259,19 @@ export async function setup(argv: string[]): Promise<void> {
     await login(flags.phone, secrets, writes)
   } else {
     // The policy first: the config's change is what restarts the daemon, which must then find the new policy.
-    if (writes !== saved.writes) {
+    if (from || writes !== saved.writes) {
       if (!apiId || !apiHash) throw new Error('The saved session has no api_id: run `opentg auth logout`, then `opentg setup`.')
       await secrets.save({ apiId, apiHash, session, writes })
     }
+    if (from) {
+      if ((await secrets.read()).session !== session) throw new Error(`The session did not reach ${secrets.where}: it stays where it was.`)
+      console.log(`The session moved to ${secrets.where}.`)
+    }
     saveConfig({ ...existing, store, window })
+    if (from) await forget(from)
   }
 
-  const named = flags.agents?.split(',').map(name => name.trim().toLowerCase())
-  for (const agent of agents()) {
-    const wanted = named ? named.some(name => agent.name.toLowerCase().startsWith(name)) : agent.found()
-    if (!wanted) continue
+  for (const agent of wiring ?? agents().filter(a => a.found())) {
     await agent.install()
     console.log(`${agent.name} now asks you before every write, and has the opentg skill.`)
   }

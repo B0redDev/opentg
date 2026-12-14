@@ -39,27 +39,44 @@ export function help(command: string, tool: Tool): string {
   return `opentg ${command}: ${tool.description}\n\n${usage}\n\n${rows.join('\n')}`
 }
 
-/** Turns `--chat-id -100 --files a --files b` into the tool's arguments; the daemon validates them. */
-export function parse(tool: Tool, argv: string[]): Record<string, unknown> {
-  const flags = flagsOf(tool)
-  // Group and channel ids are negative, and parseArgs takes `--chat-id -100…` for a flag with no value.
+/**
+ * A value that looks like a flag stays the value of the flag before it: a negative id (`--chat-id -100…`),
+ * or a text that is `--help`. Otherwise parseArgs takes the flag for one with no value.
+ */
+function joinValues(flags: Flag[], argv: string[]): string[] {
+  const valued = new Set(flags.filter(flag => flag.type !== 'boolean').map(flag => `--${flag.name}`))
   const args: string[] = []
   for (const arg of argv) {
     const flag = args.at(-1)
-    if (/^-\d+$/.test(arg) && flag?.startsWith('--') && !flag.includes('=')) args[args.length - 1] = `${flag}=${arg}`
+    if (/^(-\d+|--help|-h)$/.test(arg) && flag !== undefined && valued.has(flag)) args[args.length - 1] = `${flag}=${arg}`
     else args.push(arg)
   }
+  return args
+}
+
+export function wantsHelp(tool: Tool, argv: string[]): boolean {
+  return joinValues(flagsOf(tool), argv).some(arg => arg === '--help' || arg === '-h')
+}
+
+/** Turns `--chat-id -100 --files a --files b` into the tool's arguments; the daemon validates them. */
+export function parse(tool: Tool, argv: string[]): Record<string, unknown> {
+  const flags = flagsOf(tool)
   const options = Object.fromEntries(
     flags.map(flag => [
       flag.name,
       { type: flag.type === 'boolean' ? ('boolean' as const) : ('string' as const), multiple: flag.repeatable },
     ]),
   )
-  const { values } = parseArgs({ args, options })
+  const { values } = parseArgs({ args: joinValues(flags, argv), options })
   const entries = flags.flatMap(flag => {
     const value = values[flag.name]
     if (value === undefined) return []
-    const cast = (raw: string | boolean) => (flag.type === 'integer' ? Number(raw) : raw)
+    const cast = (raw: string | boolean) => {
+      if (flag.type !== 'integer') return raw
+      if (typeof raw !== 'string' || !/^-?\d+$/.test(raw) || !Number.isSafeInteger(Number(raw)))
+        throw new Error(`--${flag.name} takes a whole number, not "${raw}".`)
+      return Number(raw)
+    }
     return [[flag.key, Array.isArray(value) ? value.map(cast) : cast(value)]]
   })
   return Object.fromEntries(entries)

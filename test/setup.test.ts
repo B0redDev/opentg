@@ -1,14 +1,15 @@
-import { expect, test } from 'bun:test'
-import { mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from 'node:fs'
+import { expect, spyOn, test } from 'bun:test'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { agents, GATED } from '../src/agents.ts'
+import { agents, GATED, named, type OmpConfig } from '../src/agents.ts'
 import { legacyWrites } from '../src/config.ts'
 import { CONFIG, HOME, WINDOWS } from '../src/paths.ts'
+import { choose } from '../src/setup.ts'
 import { openStore } from '../src/store.ts'
 
-function agent(home: string, name: string) {
-  const found = agents(home).find(candidate => candidate.name === name)
+function agent(home: string, name: string, omp?: OmpConfig) {
+  const found = agents(home, omp).find(candidate => candidate.name === name)
   if (!found) throw new Error(`No agent called ${name}`)
   return found
 }
@@ -82,4 +83,111 @@ test('Codex gets one prompt rule per write command after its own rules, once', a
 
 test('every command that sends or changes something is gated, and a draft is not', () => {
   expect(GATED).toEqual(['send', 'edit', 'delete', 'forward', 'react', 'mark-read'])
+})
+
+const backups = (dir: string, name: string) =>
+  readdirSync(dir)
+    .filter(file => file.startsWith(`${name}.`) && file.endsWith('.bak'))
+    .map(file => readFileSync(join(dir, file), 'utf8'))
+
+test('files opentg overwrites are kept beside the new ones', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'opentg-backup-'))
+  const claude = join(home, '.claude')
+  const codex = join(home, '.codex')
+  mkdirSync(join(claude, 'skills/opentg'), { recursive: true })
+  mkdirSync(join(codex, 'rules'), { recursive: true })
+  const settings = JSON.stringify({ model: 'opus' })
+  writeFileSync(join(claude, 'settings.json'), settings)
+  writeFileSync(join(claude, 'skills/opentg/SKILL.md'), 'my own skill')
+  writeFileSync(join(codex, 'rules/default.rules'), 'prefix_rule(pattern=["ls"], decision="allow")\n')
+  await agent(home, 'Claude Code').install()
+  await agent(home, 'Codex').install()
+  expect(backups(claude, 'settings.json')).toEqual([settings])
+  expect(backups(join(claude, 'skills/opentg'), 'SKILL.md')).toEqual(['my own skill'])
+  expect(backups(join(codex, 'rules'), 'default.rules')).toEqual(['prefix_rule(pattern=["ls"], decision="allow")\n'])
+  // Nothing changes on a second run, so nothing is copied again.
+  await agent(home, 'Claude Code').install()
+  expect(backups(claude, 'settings.json')).toHaveLength(1)
+})
+
+test('--agents takes exact names, or none alone', () => {
+  const all = agents(tmpdir())
+  expect(named('omp, Claude', all).map(candidate => candidate.id)).toEqual(['omp', 'claude'])
+  expect(named('none', all)).toEqual([])
+  for (const list of ['c', 'cod', '', 'omp,', 'none,omp', 'claude code']) {
+    expect(() => named(list, all)).toThrow('--agents takes')
+  }
+})
+
+test('a choice that is no option is asked again; Enter takes the first', () => {
+  const answers = ['x', '0', '3', '1.5', '2', '']
+  const asked = spyOn(globalThis, 'prompt').mockImplementation(() => answers.shift() ?? null)
+  const shown = spyOn(console, 'log').mockImplementation(() => {})
+  try {
+    const options = [
+      { value: 'a', label: 'A' },
+      { value: 'b', label: 'B' },
+    ]
+    expect(choose('Which?', options)).toBe('b')
+    expect(asked).toHaveBeenCalledTimes(5)
+    expect(choose('Which?', options)).toBe('a')
+  } finally {
+    asked.mockRestore()
+    shown.mockRestore()
+  }
+})
+
+function fakeOmp(stored: unknown[], dir = mkdtempSync(join(tmpdir(), 'opentg-omp-')), project: unknown[] = []) {
+  const sets: unknown[][] = []
+  const config: OmpConfig = async (...args) => {
+    if (args[0] === 'get') return JSON.stringify({ key: 'bash.patterns', value: [...project, ...stored] })
+    if (args[0] === 'list') return JSON.stringify({ 'bash.patterns': { value: stored } })
+    if (args[0] === 'set') {
+      stored = JSON.parse(args[2] ?? '[]')
+      sets.push(stored)
+      return ''
+    }
+    return `${dir}\n`
+  }
+  return { config, sets, dir, rules: () => stored }
+}
+
+test("omp: the rules of the folder setup runs in are not copied into the user's own", async () => {
+  const project = [{ match: 'make *', approval: 'allow' }]
+  const omp = fakeOmp([], undefined, project)
+  await agent(mkdtempSync(join(tmpdir(), 'opentg-omp-home-')), 'omp', omp.config).install()
+  expect(omp.rules()).toEqual(GATED.map(verb => ({ match: `*opentg ${verb}*`, approval: 'prompt' })))
+})
+
+const prompts = GATED.map(verb => ({ match: `*opentg ${verb}*`, approval: 'prompt' }))
+
+test('omp: an allow rule ahead of the approval rules is found, and the rules move in front of it', async () => {
+  const allowed = [
+    { match: 'git *', approval: 'allow' },
+    { match: '*opentg*', approval: 'allow' },
+  ]
+  const omp = fakeOmp([...allowed, ...prompts])
+  writeFileSync(join(omp.dir, 'config.yml'), 'bash: {}\n')
+  const wired = agent(mkdtempSync(join(tmpdir(), 'opentg-omp-home-')), 'omp', omp.config)
+  expect(await wired.missing()).toContain('an allow rule in bash.patterns comes before them')
+  await wired.install()
+  expect(omp.rules()).toEqual([...prompts, ...allowed])
+  expect(backups(omp.dir, 'config.yml')).toEqual(['bash: {}\n'])
+  expect(await wired.missing()).toEqual([])
+})
+
+test('omp: rules that allow other commands change nothing, and an allow with the same match is not ours', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'opentg-omp-home-'))
+  const elsewhere = [
+    { match: 'opentg chats*', approval: 'allow' },
+    { path: '/work', patterns: [{ match: '*', approval: 'allow' }] },
+  ]
+  const fine = fakeOmp([...prompts, ...elsewhere])
+  await agent(home, 'omp', fine.config).install()
+  expect(fine.sets).toEqual([])
+  expect(existsSync(join(fine.dir, 'config.yml'))).toBe(false)
+
+  const loose = fakeOmp([{ match: '*opentg send*', approval: 'allow' }])
+  await agent(home, 'omp', loose.config).install()
+  expect(loose.rules()).toEqual([...prompts, { match: '*opentg send*', approval: 'allow' }])
 })
