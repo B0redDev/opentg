@@ -49,12 +49,17 @@ export const tools = {
   telegram_messages: {
     write: false,
     description:
-      'Read one chat, oldest first, without marking anything read. Default: the latest 30 messages. `before_id` pages back, `around_id` shows a message in context.',
+      'Read one chat, oldest first, without marking anything read. Default: the latest 30 messages. `unread` keeps what the user has not read yet, `before_id` pages back, `around_id` shows a message in context.',
     input: z.object({
       chat_id,
       topic_id,
       limit: limit(30),
-      since: date.describe('Only messages from this day on, YYYY-MM-DD: keeps old history out of the read'),
+      since: z
+        .string()
+        .regex(/^\d{4}-\d{2}-\d{2}(T\d{2}:\d{2})?$/)
+        .optional()
+        .describe('Only messages from this local day, YYYY-MM-DD, or time, YYYY-MM-DDTHH:MM, on: keeps old history out of the read'),
+      unread: z.boolean().optional().describe("Only the messages after the last one the user read; the user's own replies among them stay"),
       before_id: z.number().int().optional(),
       around_id: z.number().int().optional(),
     }),
