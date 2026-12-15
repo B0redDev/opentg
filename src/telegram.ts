@@ -498,11 +498,16 @@ export function handlers(tg: TelegramClient, me: string, options: Options = {}):
       for await (const dialog of tg.iterDialogs({ limit: WAIT_CHATS })) dialogs.set(dialog.peer.id, dialog)
       return dialogs
     }
+    const started = new Date()
     const start = await recent()
+    // A chat counts when its unread count grew: its last message may be one the user sent since.
     const fresh = (now: Map<number, Dialog>) =>
       [...now.values()].filter(dialog => {
-        const last = dialog.lastMessage
-        return last && !last.isOutgoing && last.id > (start.get(dialog.peer.id)?.lastMessage?.id ?? 0) && needsReading(dialog)
+        const before = start.get(dialog.peer.id)
+        const grew = before
+          ? dialog.unreadCount > before.unreadCount
+          : dialog.lastMessage !== null && dialog.lastMessage.date >= started
+        return grew && needsReading(dialog)
       })
     const signal = AbortSignal.timeout(timeout * 1000)
     try {

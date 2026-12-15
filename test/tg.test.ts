@@ -279,17 +279,27 @@ test('a wait without a chat ignores a muted chat unless it mentions the user', a
   expect(labels(await waiting)).toEqual(['Gruppo'])
 })
 
-test('a wait without a chat counts a chat that was not in the first look, and never the login-code chat', async () => {
+test('a wait without a chat counts a chat new to the list only for a message since the start, never the login-code chat', async () => {
   const service = user(777000, 'Telegram')
   const { run, arrive, looked, show } = anyWait([dialog(service, { lastMessage: message(1, 'old') })])
   const waiting = run.telegram_wait({ timeout: 20 })
   await looked
   const unread = { isUnread: true, unreadCount: 1 }
   show([
-    dialog(service, { ...unread, lastMessage: message(2, 'code 12345') }),
-    dialog(mario, { ...unread, lastMessage: message(3, 'new') }),
+    dialog(service, { ...unread, lastMessage: message(2, 'code 12345', { date: new Date() }) }),
+    dialog(user(43, 'Luigi Bianchi'), { ...unread, lastMessage: message(4, 'unread for days') }),
+    dialog(mario, { ...unread, lastMessage: message(3, 'new', { date: new Date() }) }),
   ])
   arrive(message(3, 'new', { chat: mario }))
+  expect(labels(await waiting)).toEqual([MARIO])
+})
+
+test('a wait without a chat still counts a chat whose last message is one the user sent after the new one', async () => {
+  const { run, arrive, looked, show } = anyWait([dialog(mario, { lastMessage: message(1, 'old') })])
+  const waiting = run.telegram_wait({ timeout: 20 })
+  await looked
+  show([dialog(mario, { isUnread: true, unreadCount: 1, lastMessage: message(3, 'sent by me', { isOutgoing: true }) })])
+  arrive(message(2, 'new', { chat: mario }))
   expect(labels(await waiting)).toEqual([MARIO])
 })
 
