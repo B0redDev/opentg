@@ -2,7 +2,7 @@ import { existsSync } from 'node:fs'
 import { parseArgs } from 'node:util'
 import { renderUnicodeCompact } from 'uqr'
 import { z } from 'zod'
-import { agents, named } from './agents.ts'
+import { chosen, named } from './agents.ts'
 import { type Approval, ask as askUser } from './approval.ts'
 import { type Config, legacyWrites, loadConfig, type StoreConfig, saveConfig, WritePolicy } from './config.ts'
 import { CONFIG, HOME, OPEN, WINDOWS } from './paths.ts'
@@ -204,7 +204,7 @@ export async function doctor(): Promise<void> {
   const heard = transcriber ? `Transcription with \`${transcriber}\`` : 'No speech-to-text command for voice messages'
   check(transcriber !== null, heard, `set "transcribe" in ${CONFIG} to a speech-to-text command`)
 
-  for (const agent of agents().filter(a => a.found())) {
+  for (const agent of chosen(config.agents)) {
     const missing = await agent.missing()
     check(!missing.length, `${agent.name} ${agent.does}`, `\`opentg setup\` wires it (${missing.join(', ')})`)
   }
@@ -230,6 +230,7 @@ export async function setup(argv: string[]): Promise<void> {
   // Before anything is done: a typo here must not leave a setup half made.
   const wiring = flags.agents === undefined ? undefined : named(flags.agents)
   const existing = existsSync(CONFIG) ? loadConfig() : undefined
+  const picked = wiring?.map(agent => agent.id) ?? existing?.agents
   const store: StoreConfig = flags.store || !existing ? await pickStore(flags.store, flags) : existing.store
   const secrets = openStore(store)
   let saved = await secrets.read()
@@ -258,7 +259,7 @@ export async function setup(argv: string[]): Promise<void> {
 
   const { apiId, apiHash, session } = saved
   if (!session) {
-    saveConfig({ ...existing, store, window })
+    saveConfig({ ...existing, store, window, agents: picked })
     await login(flags.phone, secrets, writes)
   } else {
     if (from || writes !== saved.writes) {
@@ -271,14 +272,14 @@ export async function setup(argv: string[]): Promise<void> {
       if ((await secrets.read()).session !== session) throw new Error(`The session did not reach ${secrets.where}: it stays where it was.`)
       console.log(`The session moved to ${secrets.where}.`)
     }
-    saveConfig({ ...existing, store, window })
+    saveConfig({ ...existing, store, window, agents: picked })
     if (from)
       await forget(from).catch(error =>
         console.log(`The session is still in ${from.where} too (${error instanceof Error ? error.message : error}): remove it there by hand.`),
       )
   }
 
-  for (const agent of wiring ?? agents().filter(a => a.found())) {
+  for (const agent of wiring ?? chosen(picked)) {
     await agent.install()
     console.log(`${agent.name} now ${agent.does}.`)
   }

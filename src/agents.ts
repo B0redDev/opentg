@@ -245,3 +245,8 @@ export function named(list: string, all = agents()): Agent[] {
     throw new Error(`--agents takes ${all.map(agent => agent.id).join(', ')}, or none alone; not "${list}".`)
   return all.filter(agent => ids.includes(agent.id))
 }
+
+/** The agents a later setup wires and doctor checks: the ones picked with `--agents`, else every one; found only. */
+export function chosen(ids: string[] | undefined, all = agents()): Agent[] {
+  return all.filter(agent => (!ids || ids.includes(agent.id)) && agent.found())
+}

@@ -23,6 +23,8 @@ const Config = z.object({
   window: z.enum(['slip', 'chat', 'corner']).default('slip'),
   /** Command that takes an audio file as its last argument and prints the text; default: Hex when installed. */
   transcribe: z.string().optional(),
+  /** The agents picked with `--agents`; when absent, every agent found. */
+  agents: z.array(z.string()).optional(),
 })
 
 export type StoreConfig = z.output<typeof StoreConfig>

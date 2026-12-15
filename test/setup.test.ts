@@ -2,7 +2,7 @@ import { expect, spyOn, test } from 'bun:test'
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { isAbsolute, join } from 'node:path'
-import { agents, GATED, named, type OmpConfig } from '../src/agents.ts'
+import { agents, chosen, GATED, named, type OmpConfig } from '../src/agents.ts'
 import { legacyWrites } from '../src/config.ts'
 import { CONFIG, HOME, WINDOWS } from '../src/paths.ts'
 import { choose } from '../src/setup.ts'
@@ -157,6 +157,16 @@ test('--agents takes exact names, or none alone', () => {
   for (const list of ['c', 'cod', '', 'omp,', 'none,omp', 'claude code']) {
     expect(() => named(list, all)).toThrow('--agents takes')
   }
+})
+
+test('setup and doctor keep to the agents picked and still there, and without a pick take the ones found', () => {
+  const home = mkdtempSync(join(tmpdir(), 'opentg-chosen-'))
+  mkdirSync(join(home, '.cursor'))
+  const all = agents(home)
+  expect(chosen(['cursor', 'claude-desktop'], all).map(candidate => candidate.id)).toEqual(['cursor'])
+  expect(chosen([], all)).toEqual([])
+  expect(chosen(undefined, all).map(candidate => candidate.id)).toContain('cursor')
+  expect(chosen(undefined, all).map(candidate => candidate.id)).not.toContain('claude-desktop')
 })
 
 test('a choice that is no option is asked again; Enter takes the first', () => {
