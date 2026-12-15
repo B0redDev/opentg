@@ -129,8 +129,8 @@ Whatever the policy:
 `opentg setup` finds omp, Claude Code and Codex, gives each the opentg skill, and adds the rules that make it ask
 you before `send`, `edit`, `delete`, `unschedule`, `forward`, `react` and `mark-read`. It also finds Claude Desktop
 and Cursor, which have no shell to run the CLI from, and adds opentg's MCP server to them, named `telegram`. Pick
-them yourself with `--agents omp,claude,codex,claude-desktop,cursor` or `--agents none`. `opentg doctor` tells you
-what is wired and what is not.
+them yourself with `--agents omp,claude,codex,claude-desktop,cursor` or `--agents none`: later runs of `setup` and
+`opentg doctor` keep to that pick. `opentg doctor` tells you what is wired and what is not.
 
 ## Where the session is kept
 
