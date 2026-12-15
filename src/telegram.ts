@@ -593,8 +593,7 @@ export function handlers(tg: TelegramClient, me: string, options: Options = {}):
     telegram_messages: tool(tools.telegram_messages.input, async args => {
       const { chat_id, topic_id, limit = 30, before_id, around_id, since, unread } = args
       if (before_id && around_id) throw new Error('before_id and around_id both place the page: pass one.')
-      if (unread && (before_id || around_id))
-        throw new Error('unread reads the newest messages: it takes no before_id or around_id.')
+      if (unread && around_id) throw new Error('unread reads from the newest message back: it takes before_id, not around_id.')
       readable(chat_id)
       const from = since ? moment(since) : undefined
       const around = around_id ? { offset: around_id, addOffset: -Math.ceil(limit / 2) } : undefined
@@ -617,7 +616,7 @@ export function handlers(tg: TelegramClient, me: string, options: Options = {}):
       }
       const fetched = page.toReversed()
       const messages = fetched.filter(m => m.id > readUpTo && (!from || m.date >= from))
-      if (unread && !messages.length) return `Nothing unread in chat ${chat_id} ${label(peer)}.`
+      if (unread && messages.every(m => m.isOutgoing)) return `Nothing unread in chat ${chat_id} ${label(peer)}.`
 
       const byId = new Map(messages.map(m => [m.id, m]))
       const offPage = messages.map(answered).filter(id => id && !byId.has(id))

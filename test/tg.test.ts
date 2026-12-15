@@ -243,18 +243,19 @@ test('since keeps older history out of a read, and stops offering it', async () 
 })
 
 test('unread keeps what comes after the last message the user read', async () => {
-  const page = [message(9, 'ci sei?'), message(8, 'ciao'), message(6, 'già letto')]
+  const page = [message(10, 'arrivo', { isOutgoing: true }), message(9, 'ci sei?'), message(8, 'ciao'), message(6, 'già letto')]
   const read = (lastReadIngoing: number) =>
     fake({ getHistory: async () => page, getPeerDialogs: async () => [dialog(mario, { lastReadIngoing })] }).run
   expect((await read(7).telegram_messages({ chat_id: 42, unread: true })).split('\n').slice(1)).toEqual([
-    `Chat 42 ${MARIO}: 2 messages, oldest first. They have read up to #0.`,
+    `Chat 42 ${MARIO}: 3 messages, oldest first. They have read up to #0.`,
     '--- unread ---',
     '#8 2026-12-11 10:30 Mario Rossi: ciao',
     '#9 2026-12-11 10:30 Mario Rossi: ci sei?',
+    '#10 2026-12-11 10:30 me: arrivo',
   ])
   expect(await read(9).telegram_messages({ chat_id: 42, unread: true })).toBe(`Nothing unread in chat 42 ${MARIO}.`)
-  for (const place of [{ before_id: 9 }, { around_id: 8 }])
-    await expect(read(7).telegram_messages({ chat_id: 42, unread: true, ...place })).rejects.toThrow('unread')
+  expect(await read(7).telegram_messages({ chat_id: 42, unread: true, before_id: 11 })).toContain('#8')
+  await expect(read(7).telegram_messages({ chat_id: 42, unread: true, around_id: 8 })).rejects.toThrow('around_id')
 })
 
 test('since takes a local time, and refuses a day or time that does not exist', async () => {

@@ -59,7 +59,7 @@ export const tools = {
         .regex(/^\d{4}-\d{2}-\d{2}(T\d{2}:\d{2})?$/)
         .optional()
         .describe('Only messages from this local day, YYYY-MM-DD, or time, YYYY-MM-DDTHH:MM, on: keeps old history out of the read'),
-      unread: z.boolean().optional().describe('Only the messages after the last one the user read'),
+      unread: z.boolean().optional().describe("Only the messages after the last one the user read; the user's own replies among them stay"),
       before_id: z.number().int().optional(),
       around_id: z.number().int().optional(),
     }),
