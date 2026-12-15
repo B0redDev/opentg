@@ -596,6 +596,7 @@ export function handlers(tg: TelegramClient, me: string, options: Options = {}):
       if (unread && (before_id || around_id))
         throw new Error('unread reads the newest messages: it takes no before_id or around_id.')
       readable(chat_id)
+      const from = since ? moment(since) : undefined
       const around = around_id ? { offset: around_id, addOffset: -Math.ceil(limit / 2) } : undefined
       const page = topic_id
         ? await tg.searchMessages({ chatId: chat_id, threadId: topic_id, limit, ...(around ?? { offset: before_id }) })
@@ -614,7 +615,6 @@ export function handlers(tg: TelegramClient, me: string, options: Options = {}):
         if (!read) throw new Error(`No read state for chat ${chat_id}: read it without unread.`)
         readUpTo = read.lastReadIngoing
       }
-      const from = since ? moment(since) : undefined
       const fetched = page.toReversed()
       const messages = fetched.filter(m => m.id > readUpTo && (!from || m.date >= from))
       if (unread && !messages.length) return `Nothing unread in chat ${chat_id} ${label(peer)}.`
