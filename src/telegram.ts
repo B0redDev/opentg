@@ -27,6 +27,8 @@ const WRITES_PER_HOUR = 30
 // How far one read looks: chats scanned for a filter, messages a wait returns, bytes a download takes.
 const CHATS_SCANNED = 1000
 const WAIT_MESSAGES = 30
+// The most recent chats an any-chat wait watches.
+const WAIT_CHATS = 100
 const DOWNLOAD_LIMIT = 1024 * 1024 * 1024
 const TRANSCRIBE_MS = 300_000
 // People answer in bursts of short messages: a wait gives the burst this long to finish.
@@ -268,6 +270,10 @@ function dialogLine(dialog: Dialog): string {
   return [peer.id, label(peer), info.join(', '), preview(dialog.lastMessage)].join('\t')
 }
 
+/** What `chats --unread` lists: unread, and when muted only if it mentions the user. */
+const needsReading = (dialog: Dialog, muted = false) =>
+  dialog.peer.id !== SERVICE_CHAT && dialog.isUnread && (muted || !dialog.isMuted || dialog.unreadMentionsCount > 0)
+
 /** The user, asked, said no. */
 class Denied extends Error {}
 
@@ -469,7 +475,10 @@ export function handlers(tg: TelegramClient, me: string, options: Options = {}):
   // The updates of every chat cost traffic and memory for as long as they flow: they flow only while a call waits.
   const arrivals = new EventEmitter()
   tg.onNewMessage.add(message => {
-    if (!message.isOutgoing) arrivals.emit(String(message.chat.id))
+    if (!message.isOutgoing) {
+      arrivals.emit(String(message.chat.id))
+      arrivals.emit('*')
+    }
   })
   let waiters = 0
   let updates = Promise.resolve()
@@ -480,6 +489,42 @@ export function handlers(tg: TelegramClient, me: string, options: Options = {}):
     // One loop that fails to start or stop must not stall every later wait.
     updates = done.catch(() => {})
     return done
+  }
+
+  // Updates only trigger an early look: Telegram does not push every chat that is not open, so the dialog list decides.
+  const waitAny = async (timeout: number) => {
+    const recent = async () => {
+      const dialogs = new Map<number, Dialog>()
+      for await (const dialog of tg.iterDialogs({ limit: WAIT_CHATS })) dialogs.set(dialog.peer.id, dialog)
+      return dialogs
+    }
+    const start = await recent()
+    const fresh = (now: Map<number, Dialog>) =>
+      [...now.values()].filter(dialog => {
+        const last = dialog.lastMessage
+        return last && !last.isOutgoing && last.id > (start.get(dialog.peer.id)?.lastMessage?.id ?? 0) && needsReading(dialog)
+      })
+    const signal = AbortSignal.timeout(timeout * 1000)
+    try {
+      await listen(1)
+      for (;;) {
+        const looking = new AbortController()
+        const arrived = once(arrivals, '*', { signal: AbortSignal.any([signal, looking.signal]) }).catch(() => {})
+        try {
+          if (signal.aborted || fresh(await recent()).length > 0) break
+          await Promise.race([arrived, Bun.sleep(RECHECK_MS)])
+        } finally {
+          looking.abort()
+        }
+      }
+      if (!signal.aborted) await Bun.sleep(burstMs)
+    } finally {
+      await listen(-1)
+    }
+    const found = fresh(await recent()).slice(0, WAIT_MESSAGES)
+    return found.length
+      ? `${UNTRUSTED}id\tlabel\tinfo\tlast message\n${found.map(dialogLine).join('\n')}`
+      : `No new message in ${timeout} s.`
   }
 
   const locate = async (chatId: number, messageId: number): Promise<Downloadable> => {
@@ -547,7 +592,7 @@ export function handlers(tg: TelegramClient, me: string, options: Options = {}):
         if (peer.id === SERVICE_CHAT) return false
         if (needle && !fold(label(peer)).includes(needle)) return false
         if (kind && kindOf(peer) !== kind) return false
-        if (unread && !(dialog.isUnread && (args.muted || !dialog.isMuted || dialog.unreadMentionsCount > 0))) return false
+        if (unread && !needsReading(dialog, args.muted)) return false
         if (waiting && !(kindOf(peer) === 'user' && label(peer) !== 'Saved Messages' && last && !last.isOutgoing)) return false
         return true
       }
@@ -671,6 +716,10 @@ export function handlers(tg: TelegramClient, me: string, options: Options = {}):
     }),
 
     telegram_wait: tool(tools.telegram_wait.input, async ({ chat_id, after_id, timeout = 60 }) => {
+      if (chat_id === undefined) {
+        if (after_id !== undefined) throw new Error('after_id needs chat_id.')
+        return waitAny(timeout)
+      }
       readable(chat_id)
       const since = after_id ?? (await tg.getHistory(chat_id, { limit: 1 }))[0]?.id ?? 0
       const page = () => tg.getHistory(chat_id, { limit: WAIT_MESSAGES, minId: since })

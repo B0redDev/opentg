@@ -23,7 +23,7 @@ test('a flag the tool does not have is an error, not a silent drop', () => {
 })
 
 test('help shows how to call the command and what each flag needs', () => {
-  expect(help('wait', tools.telegram_wait)).toContain('Usage: opentg wait --chat-id <integer> [flags]')
+  expect(help('scheduled', tools.telegram_scheduled)).toContain('Usage: opentg scheduled --chat-id <integer> [flags]')
   expect(help('send', tools.telegram_send)).toContain('--chat-id <integer>  required; Chat id')
   expect(help('send', tools.telegram_send)).toContain('--files <string>  repeatable;')
 })

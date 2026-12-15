@@ -38,6 +38,7 @@ opentg search --query "preventivo" --chat-id 42  # without --chat-id: every chat
 opentg download --chat-id 42 --message-id 7      # prints the local path; read images with the read tool
 opentg transcribe --chat-id 42 --message-id 8    # voice, audio and video messages, transcribed on this Mac
 opentg wait --chat-id 42 --after-id 9 --timeout 120   # returns when an answer arrives
+opentg wait --timeout 120                    # any chat with something new to read; only when the user asks to be told
 opentg scheduled --chat-id 42                  # what is scheduled, by the time it goes out
 opentg writes --since 2026-12-11           # what was written as the user, and what was refused
 ```

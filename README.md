@@ -56,7 +56,7 @@ for the `api_id` and `api_hash` you get there.
 | `messages` | A chat's messages: a date range, around a message, one topic |
 | `search` | Messages by text, in one chat or everywhere |
 | `scheduled` | The messages scheduled in a chat |
-| `wait` | Blocks until someone answers in a chat |
+| `wait` | Blocks until someone answers in a chat, or writes in any chat |
 | `download` | Saves the file of a message |
 | `transcribe` | Turns a voice or video message into text |
 

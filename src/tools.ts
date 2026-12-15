@@ -85,9 +85,9 @@ export const tools = {
   telegram_wait: {
     write: false,
     description:
-      'Wait for new incoming messages in a chat, such as the answer to a message just sent. Returns them as soon as they arrive, or says that none came.',
+      'Wait for new incoming messages in a chat, such as the answer to a message just sent, and return them; without `chat_id`, wait for any chat that `chats --unread` would list and return one row per chat. Says so when none came.',
     input: z.object({
-      chat_id,
+      chat_id: chat_id.optional(),
       after_id: z
         .number()
         .int()
