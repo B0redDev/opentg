@@ -159,11 +159,14 @@ test('--agents takes exact names, or none alone', () => {
   }
 })
 
-test('setup and doctor keep to the agents picked, and without a pick take the ones found', () => {
-  const all = agents(mkdtempSync(join(tmpdir(), 'opentg-chosen-')))
-  expect(chosen(['omp', 'cursor'], all).map(candidate => candidate.id)).toEqual(['omp', 'cursor'])
+test('setup and doctor keep to the agents picked and still there, and without a pick take the ones found', () => {
+  const home = mkdtempSync(join(tmpdir(), 'opentg-chosen-'))
+  mkdirSync(join(home, '.cursor'))
+  const all = agents(home)
+  expect(chosen(['cursor', 'claude-desktop'], all).map(candidate => candidate.id)).toEqual(['cursor'])
   expect(chosen([], all)).toEqual([])
-  expect(chosen(undefined, all).map(candidate => candidate.id)).not.toContain('cursor')
+  expect(chosen(undefined, all).map(candidate => candidate.id)).toContain('cursor')
+  expect(chosen(undefined, all).map(candidate => candidate.id)).not.toContain('claude-desktop')
 })
 
 test('a choice that is no option is asked again; Enter takes the first', () => {

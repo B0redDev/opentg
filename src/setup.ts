@@ -279,7 +279,7 @@ export async function setup(argv: string[]): Promise<void> {
       )
   }
 
-  for (const agent of chosen(picked)) {
+  for (const agent of wiring ?? chosen(picked)) {
     await agent.install()
     console.log(`${agent.name} now ${agent.does}.`)
   }
