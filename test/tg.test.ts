@@ -231,6 +231,82 @@ test('a wait returns when a message arrives, and updates flow only meanwhile', a
   expect(calls).toEqual([['startUpdatesLoop'], ['stopUpdatesLoop']])
 })
 
+function anyWait(start: object[]) {
+  let list = start
+  let reads = 0
+  const looked = Promise.withResolvers<void>()
+  const world = fake({
+    async *iterDialogs() {
+      if (++reads === 2) looked.resolve()
+      yield* list
+    },
+  })
+  return { ...world, looked: looked.promise, show: (next: object[]) => void (list = next) }
+}
+
+test('a wait without a chat returns the chats that got something new, and updates flow only meanwhile', async () => {
+  const { calls, run, arrive, looked, show } = anyWait([dialog(mario, { lastMessage: message(1, 'old') })])
+  const waiting = run.telegram_wait({ timeout: 20 })
+  await looked
+  expect(calls).toEqual([['startUpdatesLoop']])
+  show([dialog(mario, { isUnread: true, unreadCount: 1, lastMessage: message(2, 'new') })])
+  arrive(message(2, 'new', { chat: mario }))
+  const rows = await waiting
+  expect(labels(rows)).toEqual([MARIO])
+  expect(rows).toContain('1 unread')
+  expect(calls).toEqual([['startUpdatesLoop'], ['stopUpdatesLoop']])
+})
+
+test('a wait without a chat ignores a muted chat unless it mentions the user', async () => {
+  const group = chat(-2, 'Gruppo', 'supergroup')
+  const quiet = [dialog(group, { lastMessage: message(1, 'old') })]
+  const ping = (extra: object) => [
+    dialog(group, { isUnread: true, unreadCount: 1, isMuted: true, lastMessage: message(2, 'new'), ...extra }),
+  ]
+
+  const muted = anyWait(quiet)
+  const none = muted.run.telegram_wait({ timeout: 1 })
+  await muted.looked
+  muted.show(ping({}))
+  muted.arrive(message(2, 'new', { chat: group }))
+  expect(await none).toBe('No new message in 1 s.')
+
+  const mentioned = anyWait(quiet)
+  const waiting = mentioned.run.telegram_wait({ timeout: 20 })
+  await mentioned.looked
+  mentioned.show(ping({ unreadMentionsCount: 1 }))
+  mentioned.arrive(message(2, 'new', { chat: group }))
+  expect(labels(await waiting)).toEqual(['Gruppo'])
+})
+
+test('a wait without a chat counts a chat new to the list only for a message since the start, never the login-code chat', async () => {
+  const service = user(777000, 'Telegram')
+  const { run, arrive, looked, show } = anyWait([dialog(service, { lastMessage: message(1, 'old') })])
+  const waiting = run.telegram_wait({ timeout: 20 })
+  await looked
+  const unread = { isUnread: true, unreadCount: 1 }
+  show([
+    dialog(service, { ...unread, lastMessage: message(2, 'code 12345', { date: new Date() }) }),
+    dialog(user(43, 'Luigi Bianchi'), { ...unread, lastMessage: message(4, 'unread for days') }),
+    dialog(mario, { ...unread, lastMessage: message(3, 'new', { date: new Date() }) }),
+  ])
+  arrive(message(3, 'new', { chat: mario }))
+  expect(labels(await waiting)).toEqual([MARIO])
+})
+
+test('a wait without a chat still counts a chat whose last message is one the user sent after the new one', async () => {
+  const { run, arrive, looked, show } = anyWait([dialog(mario, { lastMessage: message(1, 'old') })])
+  const waiting = run.telegram_wait({ timeout: 20 })
+  await looked
+  show([dialog(mario, { isUnread: true, unreadCount: 1, lastMessage: message(3, 'sent by me', { isOutgoing: true }) })])
+  arrive(message(2, 'new', { chat: mario }))
+  expect(labels(await waiting)).toEqual([MARIO])
+})
+
+test('after_id belongs to one chat: a wait without a chat refuses it', async () => {
+  await expect(fake().run.telegram_wait({ after_id: 1 })).rejects.toThrow('after_id needs chat_id')
+})
+
 test('since keeps older history out of a read, and stops offering it', async () => {
   const old = message(4, 'una password di quattro anni fa', { date: new Date(2022, 0, 5) })
   const page = Object.assign([message(9, 'di oggi'), old], { next: { id: 4, date: 0 } })
