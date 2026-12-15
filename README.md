@@ -11,6 +11,7 @@ without your approval.
 ```sh
 opentg chats --unread
 opentg messages --chat-id 5550123 --since 2026-12-01
+opentg messages --chat-id 5550123 --unread
 opentg send --chat-id 5550123 --chat-name "Mario Rossi (@mariorossi)" --text "See you Thursday at 3."
 ```
 

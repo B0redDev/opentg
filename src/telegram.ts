@@ -159,6 +159,15 @@ export const day = (iso: string, after = 0) => {
   return new Date(year, month - 1, date + after)
 }
 
+/** A local day (YYYY-MM-DD) or minute (YYYY-MM-DDTHH:MM) as a moment; an error when it cannot be one. */
+function moment(text: string): Date {
+  const at = text.length === 10 ? day(text) : new Date(text)
+  // Reading it back catches dates that roll over and times a clock change skips.
+  if (when(at).replace(' ', 'T').slice(0, text.length) !== text)
+    throw new Error(`since must be a local day like 2026-12-15 or time like 2026-12-15T14:30, got ${JSON.stringify(text)}`)
+  return at
+}
+
 function clip(text: string, max: number): string {
   const flat = plain(text.replace(/\s+/g, ' '))
   return flat.length > max ? `${flat.slice(0, max)}…` : flat
@@ -582,8 +591,10 @@ export function handlers(tg: TelegramClient, me: string, options: Options = {}):
     }),
 
     telegram_messages: tool(tools.telegram_messages.input, async args => {
-      const { chat_id, topic_id, limit = 30, before_id, around_id, since } = args
+      const { chat_id, topic_id, limit = 30, before_id, around_id, since, unread } = args
       if (before_id && around_id) throw new Error('before_id and around_id both place the page: pass one.')
+      if (unread && (before_id || around_id))
+        throw new Error('unread reads the newest messages: it takes no before_id or around_id.')
       readable(chat_id)
       const around = around_id ? { offset: around_id, addOffset: -Math.ceil(limit / 2) } : undefined
       const page = topic_id
@@ -597,15 +608,21 @@ export function handlers(tg: TelegramClient, me: string, options: Options = {}):
       const [dialog] = await tg.getPeerDialogs(chat_id)
       const [topic] = topic_id ? await tg.getForumTopicsById(chat_id, topic_id) : []
       const peer = dialog?.peer ?? (await tg.getPeer(chat_id))
-      const from = since ? day(since) : undefined
+      const read = topic ?? dialog
+      let readUpTo = 0
+      if (unread) {
+        if (!read) throw new Error(`No read state for chat ${chat_id}: read it without unread.`)
+        readUpTo = read.lastReadIngoing
+      }
+      const from = since ? moment(since) : undefined
       const fetched = page.toReversed()
-      const messages = from ? fetched.filter(m => m.date >= from) : fetched
+      const messages = fetched.filter(m => m.id > readUpTo && (!from || m.date >= from))
+      if (unread && !messages.length) return `Nothing unread in chat ${chat_id} ${label(peer)}.`
 
       const byId = new Map(messages.map(m => [m.id, m]))
       const offPage = messages.map(answered).filter(id => id && !byId.has(id))
       if (offPage.length) for (const older of await tg.getMessages(chat_id, offPage)) if (older) byId.set(older.id, older)
 
-      const read = topic ?? dialog
       const firstUnread = read && messages.find(m => !m.isOutgoing && m.id > read.lastReadIngoing)
       const lines = messages.flatMap(m => {
         const text = line(m, { withTopic: !topic_id, quoted: byId.get(answered(m)) })
