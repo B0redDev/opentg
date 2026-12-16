@@ -5,7 +5,7 @@ import { z } from 'zod'
 import { chosen, named } from './agents.ts'
 import { type Approval, ask as askUser } from './approval.ts'
 import { type Config, legacyWrites, loadConfig, type StoreConfig, saveConfig, WritePolicy } from './config.ts'
-import { CONFIG, HOME, OPEN, WINDOWS } from './paths.ts'
+import { CONFIG, HOME, openUrl, WINDOWS } from './paths.ts'
 import { call } from './rpc.ts'
 import { forget, openStore, type Secrets, type Store } from './store.ts'
 import { client } from './telegram.ts'
@@ -105,10 +105,10 @@ function pickWindow(): Config['window'] {
 
 async function credentials(store: Store, writes?: WritePolicy): Promise<Pick<Secrets, 'apiId' | 'apiHash'>> {
   const page = 'https://my.telegram.org/apps'
+  const opening = openUrl(page) ? 'Opening' : 'Open in your browser'
   console.log(
-    `\nTelegram wants every client to bring its own app. Opening ${page}:\ncreate one (any title, platform Desktop) and copy its api_id and api_hash here.`,
+    `\nTelegram wants every client to bring its own app. ${opening} ${page}:\ncreate one (any title, platform Desktop) and copy its api_id and api_hash here.`,
   )
-  Bun.spawn([...OPEN, page], { stdout: 'ignore', stderr: 'ignore' })
   const apiId = Number(ask('api_id:'))
   const apiHash = ask('api_hash:', true)
   if (!Number.isInteger(apiId) || !/^[0-9a-f]{32}$/.test(apiHash))
