@@ -87,8 +87,17 @@ export function writePrivate(path: string, data: string): void {
   }
 }
 
-/** The command that opens an address in the user's browser. */
-export const OPEN = process.platform === 'darwin' ? ['open'] : WINDOWS ? ['explorer'] : ['xdg-open']
+/**
+ * Opens an address in the user's browser; false when nothing here can. Linux tries xdg-open, then the ways WSL
+ * reaches the Windows browser: wslview, and explorer.exe, which WSL puts on PATH.
+ */
+export function openUrl(url: string): boolean {
+  const opener = (process.platform === 'darwin' ? ['open'] : WINDOWS ? ['explorer'] : ['xdg-open', 'wslview', 'explorer.exe'])
+    .map(name => Bun.which(name, { PATH: process.env.PATH }))
+    .find(path => path !== null)
+  if (opener) Bun.spawn([opener, url], { stdin: 'ignore', stdout: 'ignore', stderr: 'ignore' })
+  return opener !== undefined
+}
 
 /** How to start this same program again: a release is one binary, a checkout is bun plus the entry file. */
 export const SELF = /^(\/\$bunfs\/|B:[\\/]~BUN[\\/])/.test(Bun.main) ? [process.execPath] : [process.execPath, Bun.main]

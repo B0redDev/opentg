@@ -4,9 +4,27 @@ import { tmpdir } from 'node:os'
 import { isAbsolute, join } from 'node:path'
 import { agents, chosen, GATED, named, type OmpConfig } from '../src/agents.ts'
 import { legacyWrites } from '../src/config.ts'
-import { CONFIG, HOME, WINDOWS } from '../src/paths.ts'
+import { CONFIG, HOME, openUrl, WINDOWS } from '../src/paths.ts'
 import { choose } from '../src/setup.ts'
 import { openStore } from '../src/store.ts'
+
+test.if(process.platform === 'linux')('without xdg-open, WSL opens the address in Windows; with nothing, says so', () => {
+  const bin = mkdtempSync(join(tmpdir(), 'opentg-bin-'))
+  writeFileSync(join(bin, 'explorer.exe'), '#!/bin/sh\n', { mode: 0o755 })
+  const spawn = spyOn(Bun, 'spawn').mockImplementation((() => ({})) as never)
+  const path = process.env.PATH
+  try {
+    process.env.PATH = bin
+    expect(openUrl('https://my.telegram.org/apps')).toBe(true)
+    expect(spawn.mock.calls[0]?.[0]).toEqual([join(bin, 'explorer.exe'), 'https://my.telegram.org/apps'])
+    process.env.PATH = join(bin, 'empty')
+    expect(openUrl('https://my.telegram.org/apps')).toBe(false)
+    expect(spawn).toHaveBeenCalledTimes(1)
+  } finally {
+    process.env.PATH = path
+    spawn.mockRestore()
+  }
+})
 
 function agent(home: string, name: string, omp?: OmpConfig) {
   const found = agents(home, omp).find(candidate => candidate.name === name)

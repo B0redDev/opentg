@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import approvePage from './approve.html.txt' with { type: 'text' }
-import { HOME, OPEN, SELF, WINDOWS } from './paths.ts'
+import { HOME, openUrl, SELF, WINDOWS } from './paths.ts'
 import frameless from './window.js.txt' with { type: 'text' }
 
 export interface Bubble {
@@ -71,7 +71,7 @@ const show: Show = (url, layout) => {
     .find(path => path !== null)
   const quiet = { stdin: 'ignore', stdout: 'ignore', stderr: 'ignore' } as const
   if (!chromium) {
-    Bun.spawn([...OPEN, url], quiet)
+    if (!openUrl(url)) throw new Error('Nothing here opens a browser for the approval window: install xdg-utils.')
     return { closed: new Promise(() => {}), close() {} }
   }
   const flags = ['--no-first-run', '--no-default-browser-check', '--password-store=basic']
