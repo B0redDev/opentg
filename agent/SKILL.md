@@ -53,6 +53,7 @@ opentg send --chat-id 42 --chat-name "Mario Rossi (@mariorossi)" --text "Hi, don
 opentg send --chat-id 42 --chat-name "Mario Rossi (@mariorossi)" --files /abs/report.pdf --text "Here is the report"
 opentg send --chat-id 42 --chat-name "Mario Rossi (@mariorossi)" --reply-to 7 --schedule 2026-12-24T09:00 --text "Auguri"
 opentg draft --chat-id 42 --chat-name "Mario Rossi (@mariorossi)" --text "A draft to review"
+opentg react --chat-id 42 --chat-name "Mario Rossi (@mariorossi)" --message-id 7 --emoji "👍"   # --emoji "" removes it
 ```
 
 For a text of several lines, pass `--text -` and the text on stdin:
