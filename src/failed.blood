@@ -1,6 +1,6 @@
 namespace opentg
 
-pub const VERSION: str = "0.8.0-blood.1"
+pub const VERSION: str = "0.8.0-rc.1"
 
 /// An error with a message for the user.
 pub struct Failed { message: str }

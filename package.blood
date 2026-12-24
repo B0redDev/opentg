@@ -1,6 +1,6 @@
 Package {
     name: "opentg"
-    version: "0.8.0"
+    version: "0.8.0-rc.1"
     entry: "opentg.cli.main"
     ffi: Ffi {
         symbols: ["opentg_keychain_*"]

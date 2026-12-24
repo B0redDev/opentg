@@ -11,7 +11,7 @@ PRESS=1:approve WRITES=dialog bun tools/server.mjs . "$OPENTG_HOME" >"$OPENTG_HO
 server=$!
 finish() {
   status=$?
-  [ $status = 0 ] || tail -n 30 "$OPENTG_HOME"/{server,daemon}.log
+  [ $status = 0 ] || tail -n 30 "$OPENTG_HOME"/{server,daemon}.log || true
   "$opentg" daemon stop >/dev/null 2>&1 || true
   kill $server 2>/dev/null || true
   [ -z "${kept:-}" ] || security delete-generic-password -s opentg -a telegram >/dev/null
@@ -19,7 +19,7 @@ finish() {
   exit $status
 }
 trap finish EXIT
-until grep -q READY "$OPENTG_HOME/server.log"; do sleep 0.1; done
+until grep -q READY "$OPENTG_HOME/server.log"; do kill -0 $server; sleep 0.1; done
 
 has() { # what the command must say, then the command
   want=$1; shift
