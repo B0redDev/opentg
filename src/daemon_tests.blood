@@ -94,7 +94,8 @@ fn drive(conns: std.sync.Channel<std.os.Fd>, dir: str) -> Vec<str> needs { std.s
 
 test "calls past the limit are refused while a ping answers, a stop for another build is ignored, and the slots free up" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        let dir = std.test.TempDir.with_prefix("otg-d")?
+        // A socket's path holds about a hundred bytes, and the temporary folder of macOS takes most of them.
+        let dir = provide { std.sys.Env.Overlay(std.sys.EnvPatch.new().set("TMPDIR", "/tmp")?) } { std.test.TempDir.with_prefix("otg-d")? }
         defer std.test.TempDir.close_quiet(move dir)
         let at = dir.path()
         let socket = "$at/s.sock"

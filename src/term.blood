@@ -28,8 +28,18 @@ pub fn line() -> Option<str> needs { std.sys.Stdio } {
     .Some(std.text.from_utf8_lossy(got.view_of()))
 }
 
+/// macOS can ask with no terminal: run by an agent, a dialog keeps the answer out of its sight.
+fn dialog(question: str, hidden: bool) -> str needs { std.sys.Process } fails { opentg.Failed } {
+    let show = "text returned of (display dialog (item 1 of argv) default answer \"\" with title \"opentg\" giving up after 300${if hidden { " with hidden answer" } else { "" }})"
+    let done = opentg.util.run("/usr/bin/osascript", ["-e", "on run argv", "-e", show, "-e", "end run", question.clone()], .None)?
+    let answer = "${done.stdout.trim()}"
+    if answer == "" { fail opentg.Failed { message: "No answer to \"$question\"" } }
+    answer
+}
+
 /// Asks on the terminal; a `hidden` answer is not echoed.
-pub fn ask(question: str, hidden: bool) -> str needs { std.sys.Stdio, std.sys.Tty } fails { opentg.Failed } {
+pub fn ask(question: str, hidden: bool) -> str needs { std.sys.Process, std.sys.Stdio, std.sys.Tty } fails { opentg.Failed } {
+    if !tty() && std.os.target() is .MacOs { return dialog(question, hidden)? }
     if !tty() { fail opentg.Failed { message: "Run this in a terminal: it has questions for you." } }
     let _ = try std.sys.Stdio.write_out("$question ")
     if !hidden {

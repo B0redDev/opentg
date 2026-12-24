@@ -1,0 +1,37 @@
+// The macOS keychain, through src/macos.c. The `security` command would do without C, but an entry it may read
+// is one that any program may read through it.
+namespace opentg.keychain
+
+@target(os: "macos")
+pub extern service Sys {
+    priv fn get(account: [u8], mut out: [u8], mut size: u64) -> i32 = "opentg_keychain_get"
+    priv fn set(account: [u8], secret: [u8]) -> i32 = "opentg_keychain_set"
+    priv fn why(status: i32, mut out: [u8], mut size: u64) = "opentg_keychain_why"
+}
+
+const NOT_FOUND: i32 = -25300
+const ROOM: u64 = 65536
+
+fn failed(status: i32) -> opentg.Failed needs { Sys } {
+    let out: Vec<u8> = Vec.filled(1024, 0)
+    let size: u64 = 0
+    if std.os.target() is .MacOs { Sys.why(status, mut out, mut size) }
+    opentg.Failed { message: "The keychain refused ($status): ${std.text.from_utf8_lossy(out[0..size])}" }
+}
+
+/// What the entry holds, "" when there is none.
+pub fn read(account: str) -> str needs { Sys } fails { opentg.Failed } {
+    let out: Vec<u8> = Vec.filled(ROOM, 0)
+    let size: u64 = 0
+    let status = NOT_FOUND
+    if std.os.target() is .MacOs { status = Sys.get(std.bytes.of_str(account), mut out, mut size) }
+    if status == NOT_FOUND { return "" }
+    if status != 0 { fail failed(status) }
+    std.text.from_utf8_lossy(out[0..size])
+}
+
+pub fn write(account: str, secret: str) needs { Sys } fails { opentg.Failed } {
+    let status = NOT_FOUND
+    if std.os.target() is .MacOs { status = Sys.set(std.bytes.of_str(account), std.bytes.of_str(secret)) }
+    if status != 0 { fail failed(status) }
+}

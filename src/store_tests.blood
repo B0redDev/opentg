@@ -65,7 +65,7 @@ test "the build stamp follows what the config says" {
 }
 
 test "the file store keeps the keys of the TypeScript, and forgetting it leaves it unable to bring a session back" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, opentg.keychain.Sys } {
         let dir = std.test.TempDir.with_prefix("opentg-store")?
         defer std.test.TempDir.close_quiet(move dir)
         provide { std.sys.Env.Overlay(std.sys.EnvPatch.new().set("OPENTG_HOME", dir.path())?) } {
@@ -90,7 +90,7 @@ test "the file store keeps the keys of the TypeScript, and forgetting it leaves 
 }
 
 test "the 1Password item hides the api_id too, gets the session on a pipe and drops a policy that is no longer set" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, opentg.keychain.Sys } {
         let dir = std.test.TempDir.with_prefix("opentg-op")?
         defer std.test.TempDir.close_quiet(move dir)
         let at = dir.path()

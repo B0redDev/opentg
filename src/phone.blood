@@ -204,7 +204,7 @@ priv fn Bot.question(b: Bot, a: opentg.approval.Approval, all: Vec<Page>, wanted
 // ---- setting it up
 
 /// Walks the user through making a bot and linking it to their phone; answers what the store keeps.
-pub fn pair(app_id: i64, app_hash: str, user: i64) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio, std.sys.Tty } fails { opentg.Failed } {
+pub fn pair(app_id: i64, app_hash: str, user: i64) -> str needs { std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio, std.sys.Tty } fails { opentg.Failed } {
     opentg.term.say("\nA bot of your own will ask you on your phone. In Telegram, write /newbot to @BotFather, give it any name,\nand paste here the token it answers with. The token is not kept.")
     let token = opentg.term.ask("Bot token:", true)?
     if !token.contains(":") || token.contains(" ") { fail failed("That is not a bot token: it looks like 123456:ABC…") }

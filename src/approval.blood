@@ -46,7 +46,9 @@ pub struct Window {
     /// A Chromium browser, for a window of its own that closing answers; "" when none.
     browser: str = "",
     /// Opens an address in the user's browser.
-    opener: str = "xdg-open",
+    opener: str = "",
+    /// On macOS, a window of the system's own instead of a browser.
+    frameless: bool = false,
     seconds: u64 = 120,
     /// What the native window may take to exit after its answer.
     grace_ms: u64 = 2000,
@@ -117,8 +119,10 @@ pub fn to_json(a: Approval, seconds: i64) -> str {
 pub fn installed() -> Window needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let _ = try opentg.paths.make_home()
     let w = Window {
-        screen: std.sys.Env.var_non_empty("DISPLAY").is_some() || std.sys.Env.var_non_empty("WAYLAND_DISPLAY").is_some(),
+        screen: std.os.target() is .MacOs || std.sys.Env.var_non_empty("DISPLAY").is_some() || std.sys.Env.var_non_empty("WAYLAND_DISPLAY").is_some(),
         home: opentg.paths.home(),
+        opener: opentg.util.opener(),
+        frameless: std.os.target() is .MacOs,
     }
     // Whoever started the daemon chose its environment.
     for pair in std.sys.Env.vars() {
@@ -300,15 +304,18 @@ fn native(a: Approval, w: Window, deadline: u64) -> Option<bool> needs { std.sys
 }
 
 fn start_browser(w: Window, url: str, layout: str) -> Option<std.sys.IoChild> needs { std.sys.Process } {
-    if w.browser != "" {
-        let width: u64 = if layout == "slip" { 480 } else if layout == "chat" { 420 } else { 340 }
-        let command = std.sys.command(w.browser)
-        std.sys.arg(mut command, "--app=$url")
-        std.sys.arg(mut command, "--user-data-dir=${std.path.join(w.home, "window")}")
-        std.sys.arg(mut command, "--window-size=$width,400")
-        std.sys.arg(mut command, "--no-first-run")
-        std.sys.arg(mut command, "--no-default-browser-check")
-        std.sys.arg(mut command, "--password-store=basic")
+    let width: u64 = if layout == "slip" { 480 } else if layout == "chat" { 420 } else { 340 }
+    if w.browser != "" || w.frameless {
+        let command = std.sys.command(if w.frameless { "/usr/bin/osascript" } else { w.browser.clone() })
+        let args: Vec<str> = if w.frameless {
+            ["-l", "JavaScript", "-e", opentg.assets.FRAMELESS, url.clone(), layout.clone(), "$width"]
+        } else {
+            [
+                "--app=$url", "--user-data-dir=${std.path.join(w.home, "window")}", "--window-size=$width,400", "--no-first-run",
+                "--no-default-browser-check", "--password-store=basic",
+            ]
+        }
+        for a in args { std.sys.arg(mut command, a) }
         let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true }
         let started = try std.sys.spawn_io(command, options)
         return match move started {

@@ -2,4 +2,12 @@ Package {
     name: "opentg"
     version: "0.8.0"
     entry: "opentg.cli.main"
+    ffi: Ffi {
+        symbols: ["opentg_keychain_*"]
+        macos: Link {
+            c_sources: ["src/macos.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra"]
+            frameworks: ["CoreFoundation", "Security"]
+        }
+    }
 }

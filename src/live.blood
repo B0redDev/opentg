@@ -4,7 +4,7 @@ namespace opentg.live
 const BURST: u64 = 2_000_000_000
 
 /// Connects with the stored session and runs `work` with the client.
-pub fn with_client(work: |opentg.tg.Handle| -> ()) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { opentg.Failed } {
+pub fn with_client(work: |opentg.tg.Handle| -> ()) needs { opentg.keychain.Sys, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { opentg.Failed } {
     let config = opentg.config.load()?
     let store = opentg.store.open(config.store)
     let saved = store.read()?

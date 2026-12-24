@@ -58,11 +58,12 @@ fn mcp_client(id: str, name: str, home: str, dir: str, file: str) -> Agent {
 
 /// Every agent opentg knows, under `home`, with `omp` as the omp program.
 pub fn all(home: str, omp: str) -> Vec<Agent> {
+    let claude = if std.os.target() is .MacOs { "Library/Application Support/Claude" } else { ".config/Claude" }
     [
         Agent { id: "omp", name: "omp", does: ASKS, kind: .Omp, home: home.clone(), omp: omp.clone() },
         Agent { id: "claude", name: "Claude Code", does: ASKS, kind: .Claude, home: home.clone(), omp: "" },
         Agent { id: "codex", name: "Codex", does: ASKS, kind: .Codex, home: home.clone(), omp: "" },
-        mcp_client("claude-desktop", "Claude Desktop", home, ".config/Claude", "claude_desktop_config.json"),
+        mcp_client("claude-desktop", "Claude Desktop", home, claude, "claude_desktop_config.json"),
         mcp_client("cursor", "Cursor", home, ".cursor", "mcp.json"),
     ]
 }

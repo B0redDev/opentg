@@ -1,4 +1,4 @@
-# Installs the latest opentg release into %LOCALAPPDATA%\Programs\opentg (or $env:OPENTG_INSTALL_DIR), on your PATH.
+# Installs opentg 0.7.0, the last release for Windows, into %LOCALAPPDATA%\Programs\opentg (or $env:OPENTG_INSTALL_DIR), on your PATH.
 # irm https://raw.githubusercontent.com/B0redDev/opentg/main/install.ps1 | iex
 $ErrorActionPreference = 'Stop'
 # Windows PowerShell 5.1 draws a progress bar slower than it downloads, and may not offer TLS 1.2 by itself.
@@ -11,7 +11,7 @@ $dir = if ($env:OPENTG_INSTALL_DIR) { $env:OPENTG_INSTALL_DIR } else { Join-Path
 $asset = 'opentg-windows-x64.zip'
 # The only files that are replaced: whatever else the archive or the folder holds stays as it is.
 $files = 'opentg.exe', 'opentg-window.exe'
-$base = "https://github.com/$repo/releases/latest/download"
+$base = "https://github.com/$repo/releases/download/v0.7.0"
 $tmp = Join-Path ([IO.Path]::GetTempPath()) ([Guid]::NewGuid())
 New-Item -ItemType Directory $tmp | Out-Null
 try {

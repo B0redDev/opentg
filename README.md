@@ -17,15 +17,29 @@ opentg send --chat-id 5550123 --chat-name "Mario Rossi (@mariorossi)" --text "Se
 
 ## Install
 
-This branch is opentg rewritten in [Blood](https://github.com/anomalyco/blood). It runs on Linux (x86-64); macOS and Windows are still served by the releases made from `main`. To build it, with Blood 0.0.21 and
-Clang 16 or later:
+macOS 15 or later and Linux:
 
 ```sh
-blood build -o opentg
-install -m 755 opentg ~/.local/bin/opentg
+curl -fsSL https://raw.githubusercontent.com/B0redDev/opentg/main/install.sh | sh
 ```
 
-> Its Telegram protocol (MTProto) and the cryptography under it are its own and have had no security audit.
+or with Homebrew (recent versions ask you to trust a tap that is not theirs):
+
+```sh
+brew tap b0reddev/opentg https://github.com/B0redDev/opentg
+brew trust b0reddev/opentg
+brew install opentg
+```
+
+opentg is written in [Blood](https://github.com/anomalyco/blood) since 0.8.0. On Windows, in PowerShell, this installs
+0.7.0, the last version in TypeScript, which has neither `inbox` nor [approval on the phone](#on-your-phone):
+
+```powershell
+irm https://raw.githubusercontent.com/B0redDev/opentg/main/install.ps1 | iex
+```
+
+> **Not audited.** The Telegram protocol (MTProto) and the cryptography under it are opentg's own since 0.8.0, and no
+> security expert has reviewed them. 0.7.0 uses [mtcute](https://mtcute.dev) for both.
 
 Then run the setup, in a terminal:
 
@@ -146,7 +160,7 @@ them yourself with `--agents omp,claude,codex,claude-desktop,cursor` or `--agent
 
 Whoever has the session can act as you, so it never sits in a plain config file unless you ask for that:
 
-- `keychain`: the system keychain, through the `secret-tool` command (libsecret);
+- `keychain`: the system keychain: on macOS the login keychain, on Linux libsecret, through its `secret-tool` command;
 - `1password`: an item in a vault, through the `op` command (`--vault`, `--item`, `--account`);
 - `file`: a file only you can read, for machines with neither.
 
@@ -166,7 +180,10 @@ Downloads go to `~/Downloads/opentg`, up to 1 GB a file.
 blood check && blood lint
 blood test
 blood build -o opentg
+bun install && tools/smoke.sh ./opentg
 ```
+
+It takes Blood 0.0.21 and Clang 16 or later. The last line drives the program against a small Telegram on your machine.
 
 `OPENTG_HOME` moves the config and the daemon's state. `tools/` holds what generates the tables, the assets and the
 expected values of the tests; most of it reads the schema and the code of [mtcute](https://mtcute.dev) (`bun install`,

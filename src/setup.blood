@@ -41,7 +41,7 @@ pub fn choose(question: str, labels: [str]) -> u64 needs { std.sys.Stdio } {
     }
 }
 
-fn pick_store(kind: Option<str>, vault: Option<str>, item: Option<str>, account: Option<str>) -> opentg.config.StoreConfig needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Tty } fails { opentg.Failed } {
+fn pick_store(kind: Option<str>, vault: Option<str>, item: Option<str>, account: Option<str>) -> opentg.config.StoreConfig needs { opentg.keychain.Sys, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Tty } fails { opentg.Failed } {
     let picked = if kind is .Some(k) {
         if k != "keychain" && k != "1password" && k != "file" {
             fail opentg.Failed { message: "--store takes keychain, 1password or file, not \"$k\"." }
@@ -98,10 +98,12 @@ fn pick_window() -> str needs { std.sys.Stdio } {
     ])].clone()
 }
 
-fn credentials(store: opentg.store.Store, writes: str) -> (i64, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Tty } fails { opentg.Failed } {
+fn credentials(store: opentg.store.Store, writes: str) -> (i64, str) needs { opentg.keychain.Sys, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Tty } fails { opentg.Failed } {
     let page = "https://my.telegram.org/apps"
-    opentg.term.say("\nTelegram wants every client to bring its own app. Opening $page:\ncreate one (any title, platform Desktop) and copy its api_id and api_hash here.")
-    opentg.util.detached("xdg-open", page)
+    let opener = opentg.util.opener()
+    let opening = if opener == "" { "Open in your browser" } else { "Opening" }
+    opentg.term.say("\nTelegram wants every client to bring its own app. $opening $page:\ncreate one (any title, platform Desktop) and copy its api_id and api_hash here.")
+    if opener != "" { opentg.util.detached(opener, page) }
     let id = opentg.term.ask("api_id:", false)?
     let hash = opentg.term.ask("api_hash:", true)?
     let number: i64 = std.num.parse_i64(id) ?? 0
@@ -123,7 +125,7 @@ fn hex32(s: str) -> bool {
 }
 
 /// Logs in and keeps the session in `store`; `writes` "" keeps the policy it holds.
-pub fn login(phone: bool, store: opentg.store.Store, writes: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Tty, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Clock, std.sys.Random, std.sys.Poll, std.tasks.Tasks } fails { opentg.Failed } {
+pub fn login(phone: bool, store: opentg.store.Store, writes: str) needs { opentg.keychain.Sys, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Tty, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Clock, std.sys.Random, std.sys.Poll, std.tasks.Tasks } fails { opentg.Failed } {
     let saved = store.read()?
     if saved.session != "" { fail opentg.Failed { message: "Already logged in: run `opentg auth logout` first." } }
     let policy = if writes != "" { writes.clone() } else { saved.writes.clone() }
@@ -138,7 +140,7 @@ pub fn login(phone: bool, store: opentg.store.Store, writes: str) needs { std.sy
     opentg.term.say("Logged in as ${me.name}. The session is in ${store.where_()}.")
 }
 
-pub fn logout() needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } fails { opentg.Failed } {
+pub fn logout() needs { opentg.keychain.Sys, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } fails { opentg.Failed } {
     let store = opentg.store.open(opentg.config.load()?.store)
     let saved = store.read()?
     // A session Telegram already ended (Settings, Devices) keeps the daemon from starting: forgetting it must not need it.
@@ -283,7 +285,7 @@ fn flags(argv: [str]) -> Flags fails { opentg.Failed } {
     }
 }
 
-pub fn setup(argv: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Tty, std.tasks.Tasks } fails { opentg.Failed } {
+pub fn setup(argv: [str]) -> u8 needs { opentg.keychain.Sys, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Tty, std.tasks.Tasks } fails { opentg.Failed } {
     let flags = flags(argv)?
     let home = opentg.paths.user_home()
     // Before anything is done: a typo here must not leave a setup half made.

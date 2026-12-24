@@ -114,10 +114,11 @@ test "Claude Desktop is found by its folder" {
         defer std.test.TempDir.close_quiet(move dir)
         let desktop = agent(dir.path(), "Claude Desktop", "omp")
         assert !desktop.found()
-        std.sys.Fs.make_dir_all(std.path.join(dir.path(), ".config/Claude"))?
+        let folder = std.path.join(dir.path(), if std.os.target() is .MacOs { "Library/Application Support/Claude" } else { ".config/Claude" })
+        std.sys.Fs.make_dir_all(folder)?
         assert desktop.found()
         desktop.install()?
-        assert opentg.testing.read(std.path.join(dir.path(), ".config/Claude/claude_desktop_config.json")).contains("\"telegram\"")
+        assert opentg.testing.read(std.path.join(folder, "claude_desktop_config.json")).contains("\"telegram\"")
     }
 }
 

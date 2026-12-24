@@ -7,6 +7,7 @@ pub fn user_home() -> str needs { std.sys.Env } {
 /// Everything opentg keeps: its config, the daemon's socket and logs, and the secrets when they live in a file.
 pub fn home() -> str needs { std.sys.Env } {
     if std.sys.Env.var_non_empty("OPENTG_HOME") is .Some(set) { return set }
+    if std.os.target() is .MacOs { return std.path.join(user_home(), "Library/Application Support/opentg") }
     let state = std.sys.Env.var_non_empty("XDG_STATE_HOME") ?? std.path.join(user_home(), ".local/state")
     std.path.join(state, "opentg")
 }
@@ -72,11 +73,12 @@ pub fn launcher() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fail
 }
 
 /// Changes whenever the program or the config does: a daemon started before the change runs a stale one.
-pub fn build() -> str needs { std.sys.Env, std.sys.Fs } {
+pub fn build() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let hash = std.crypto.Sha1.new()
     if (try std.sys.Fs.read(config())) is .Ok(bytes) { hash.update(bytes) }
-    // Followed, so the daemon sees the file it was started from even once a new one took its name.
-    if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str("/proc/self/exe"))) is .Ok(st) {
+    // On Linux through /proc, so the daemon sees the file it was started from even once a new one took its name.
+    let own = if std.os.target() is .Linux { "/proc/self/exe" } else { std.sys.Process.self_path() ?? "" }
+    if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(own))) is .Ok(st) {
         hash.update("\n${st.inode} ${st.len} ${st.modified.ns}")
     }
     "${opentg.VERSION}:${opentg.util.hex(hash.finish())}"

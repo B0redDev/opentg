@@ -29,6 +29,15 @@ pub fn detached(program: str, arg: str) needs { std.sys.Process } {
     let _ = try run("sh", ["-c", "\"$$0\" \"$$1\" </dev/null >/dev/null 2>&1 &", program.clone(), arg.clone()], .None)
 }
 
+/// The program that opens an address in the user's browser, "" when there is none. WSL has the last two on PATH.
+pub fn opener() -> str needs { std.sys.Env, std.sys.Fs } {
+    let names: Vec<str> = if std.os.target() is .MacOs { ["open"] } else { ["xdg-open", "wslview", "explorer.exe"] }
+    for name in names {
+        if std.sys.which(name, .BinaryOnly) is .Some(path) { return path }
+    }
+    ""
+}
+
 /// Whether `fd` has something to read within `ns` nanoseconds; the end of a stream counts.
 pub fn readable(fd: std.os.Fd, ns: u64) -> bool needs { std.sys.Poll } fails { std.sys.IoError } {
     let p = std.sys.Poll.open()?

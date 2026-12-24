@@ -37,7 +37,7 @@ pub fn Store.where_(s: Store) -> str needs { std.sys.Env } {
     }
 }
 
-pub fn Store.read(s: Store) -> Secrets needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { opentg.Failed } {
+pub fn Store.read(s: Store) -> Secrets needs { opentg.keychain.Sys, std.sys.Env, std.sys.Fs, std.sys.Process } fails { opentg.Failed } {
     match s.kind {
         .File => {
             let path = secrets_file()
@@ -48,15 +48,19 @@ pub fn Store.read(s: Store) -> Secrets needs { std.sys.Env, std.sys.Fs, std.sys.
             }
             parse(json, path)?
         },
-        .Keychain => parse(lookup(s.program)?, "the keychain entry")?,
+        .Keychain => parse(if std.os.target() is .MacOs { opentg.keychain.read("telegram")? } else { lookup(s.program)? }, "the keychain entry")?,
         .OnePassword { account, vault, item } => read_item(s.program, account, vault, item)?,
     }
 }
 
-pub fn Store.save(s: Store, secrets: Secrets) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { opentg.Failed } {
+pub fn Store.save(s: Store, secrets: Secrets) needs { opentg.keychain.Sys, std.sys.Env, std.sys.Fs, std.sys.Process } fails { opentg.Failed } {
     match s.kind {
         .File => opentg.paths.write_private(secrets_file(), encode(secrets))?,
         .Keychain => {
+            if std.os.target() is .MacOs {
+                opentg.keychain.write("telegram", encode(secrets))?
+                return
+            }
             let args: Vec<str> = ["store", "--label=opentg"]
             for a in KEYCHAIN {
                 args.push(a.clone())
@@ -71,15 +75,17 @@ pub fn Store.save(s: Store, secrets: Secrets) needs { std.sys.Env, std.sys.Fs, s
 
 /// Clears the login and the policy from a store that is left for another: a config pointing back at it would
 /// otherwise bring the old session back, with the old, looser policy. The api_id and api_hash stay.
-pub fn Store.forget(s: Store) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { opentg.Failed } {
+pub fn Store.forget(s: Store) needs { opentg.keychain.Sys, std.sys.Env, std.sys.Fs, std.sys.Process } fails { opentg.Failed } {
     let old = s.read()?
     if old.session != "" || old.writes != "" || old.bot != "" {
         s.save(Secrets { api_id: old.api_id, api_hash: old.api_hash.clone() })?
     }
 }
 
-/// Whether the keychain can be used: `secret-tool` is there and a D-Bus session answers it.
-pub fn keychain_works() -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+/// Whether the keychain can be used: on Linux, `secret-tool` is there and a D-Bus session answers it.
+pub fn keychain_works() -> bool needs { opentg.keychain.Sys, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    // Another entry than the one with the session: macOS may ask the user before it reads that one.
+    if std.os.target() is .MacOs { return (try opentg.keychain.read("probe")).is_ok() }
     if std.sys.which("secret-tool", .BinaryOnly).is_none() { return false }
     let probe = try opentg.util.run("secret-tool", ["lookup", "service", "opentg", "account", "probe"], .None)
     // Not finding it is exit 1 and nothing said; no session bus is a message.
