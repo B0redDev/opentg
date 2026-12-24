@@ -15,10 +15,10 @@ commands and `opentg <command> --help` for a command's flags.
 - **Writes name the chat twice**: `--chat-id` and `--chat-name`, the label exactly as `opentg chats` printed it
   (`Name (@username)`; the user's own chat is `Saved Messages`). A label that does not match the id is refused.
 - **The user decides every write** (`send`, `edit`, `delete`, `unschedule`, `forward`, `react`, `mark-read`): your
-  own permission prompt shows the command, or opentg opens a window with the message, or the write is refused. So run
-  it with the final text, written the way the user writes, and do not ask in chat first. Put one write alone in its
-  shell call. A refusal ("did not approve", "read only", "drafts only") is the user's answer: do not look for another
-  way to send.
+  own permission prompt shows the command, or opentg shows them the message, in a window or on their phone, or the
+  write is refused. So run it with the final text, written the way the user writes, and do not ask in chat first. Put
+  one write alone in its shell call, and give it six minutes: an answer from the phone can take five. A refusal ("did
+  not approve", "read only", "drafts only") is the user's answer: do not look for another way to send.
 - **`opentg draft` needs no approval**: it leaves the text in the chat, unsent, for the user to finish and send.
   `--replace` overwrites the user's own unsent text, and may ask first.
 - **Reading never marks anything as read.** Open only the chats the task needs, and only the days it needs:

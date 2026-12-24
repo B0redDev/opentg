@@ -57,7 +57,7 @@ for the `api_id` and `api_hash` you get there.
 | `edit`, `delete`, `unschedule`, `forward`, `react`, `mark-read` | |
 
 Every command takes its arguments as flags: `opentg send --help`. `--text -` reads the text from stdin.
-`opentg mcp` serves the same tools to MCP clients. Under the `agent` policy, a write that comes through MCP still opens opentg's window: an MCP client can stop asking without you noticing. Name the server `telegram`.
+`opentg mcp` serves the same tools to MCP clients. Under the `agent` policy, a write that comes through MCP still goes through opentg's window or your phone: an MCP client can stop asking without you noticing. Name the server `telegram`.
 
 A daemon holds the session in memory, so commands answer at once; it starts on the first command and
 `opentg daemon stop` ends it.
@@ -70,7 +70,7 @@ for itself:
 
 | Policy | Before a message goes out as you |
 | --- | --- |
-| `dialog` (default) | opentg opens a window that shows it and waits for you |
+| `dialog` (default) | opentg shows it to you, in a window or [on your phone](#on-your-phone), and waits for you |
 | `agent` | only your agent's own permission prompt, which the setup wires |
 | `draft` | nothing is ever sent: agents can only leave drafts |
 | `readonly` | agents write nothing |
@@ -103,6 +103,24 @@ Chromium app window when a Chromium browser is installed, in a tab of your brows
 
 The window shows a file by where it really is, links resolved, and opentg reads it before asking, so what goes is
 the file as it was when you approved it. Logging out asks too, unless the policy is `agent`.
+
+### On your phone
+
+`opentg setup --ask phone` asks on your phone instead, which is how `dialog` works on a server with no screen:
+
+```sh
+opentg setup --ask phone --writes dialog
+```
+
+It has you make a bot of your own with [@BotFather](https://t.me/BotFather), paste its token and press Start. From
+then on the bot sends you each write, whole, with two buttons: Deny, and one that names what it does. After five
+minutes without an answer it is a no, and the buttons go away. `opentg setup --ask window` goes back to the window.
+
+- Telegram says who pressed, and only your own account counts. opentg has no command that presses a button, so an
+  agent cannot answer for you through it.
+- The bot logs in over the same connection as opentg does. Its token is not kept; its session is, next to yours.
+- What you are asked to approve goes through Telegram as a bot's message, which its servers can read, as they can
+  any chat that is not a secret one.
 
 Whatever the policy:
 
@@ -154,7 +172,8 @@ expected values of the tests; most of it reads the schema and the code of [mtcut
 then `bun tools/<name> .`). After changing `agent/` or `src/approve.html.txt`, run `bun tools/assets.ts`.
 
 `bun tools/server.mjs . /tmp/opentg-try` is a small Telegram on this machine: it prepares that folder, and
-`OPENTG_HOME=/tmp/opentg-try ./opentg chats` talks to it, with no account.
+`OPENTG_HOME=/tmp/opentg-try ./opentg chats` talks to it, with no account. `PRESS=1:approve` in its environment adds
+a bot and presses its buttons.
 
 ## License
 

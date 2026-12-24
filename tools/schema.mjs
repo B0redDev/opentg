@@ -6,7 +6,7 @@ const core = `${resolve(process.argv[2])}/node_modules/@mtcute/core/`
 const read = name => JSON.parse(readFileSync(core + name, 'utf8'))
 const api = read('tl/api-schema.json')
 const METHODS = `invokeWithLayer initConnection invokeWithoutUpdates help.getConfig
-auth.sendCode auth.signIn auth.exportLoginToken auth.importLoginToken auth.checkPassword auth.logOut
+auth.importBotAuthorization messages.setBotCallbackAnswer auth.sendCode auth.signIn auth.exportLoginToken auth.importLoginToken auth.checkPassword auth.logOut
 auth.exportAuthorization auth.importAuthorization account.getPassword users.getUsers contacts.getContacts updates.getState
 messages.getDialogs messages.getPeerDialogs messages.getHistory messages.search messages.searchGlobal messages.getMessages
 messages.getScheduledMessages messages.getScheduledHistory messages.sendMessage messages.sendMedia messages.sendMultiMedia

@@ -52,7 +52,7 @@ pub struct Window {
     grace_ms: u64 = 2000,
 }
 
-const NO_SCREEN: str = "This machine has no screen to show the approval window on: nothing was done. `opentg setup --writes agent` leaves the approval to your agent's own prompt, `--writes draft` leaves drafts only."
+const NO_SCREEN: str = "This machine has no screen to show the approval window on: nothing was done. `opentg setup --ask phone` asks on your phone instead, `--writes agent` leaves the approval to your agent's own prompt, `--writes draft` leaves drafts only."
 
 /// The answer is one short line.
 const ANSWER: u64 = 64

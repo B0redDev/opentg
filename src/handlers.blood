@@ -71,6 +71,7 @@ pub fn run(tool: str, args: std.json.Value, mcp: bool) -> str needs { opentg.tg.
         "status" => { return "Connected to Telegram as ${opentg.tg.Tg.settings().me}." }
         "policy" => { return opentg.tg.Tg.settings().writes }
         "logout" => { return logout()? }
+        "bot" => { return opentg.tg.Tg.settings().bot }
         _ => {}
     }
     let .Some(t) = opentg.tools.find(tool) else { fail failed("Unknown tool $tool") }

@@ -4,7 +4,7 @@ namespace opentg.tg
 pub struct Peer { id: i64, kind: str, name: str, username: str, myself: bool, forum: bool, hash: i64, min: bool }
 
 /// What the daemon was started with.
-pub struct Settings { me: str, writes: str, window: str, transcribe: str, downloads: str, log: str, burst: u64 }
+pub struct Settings { me: str, writes: str, window: str, transcribe: str, downloads: str, log: str, burst: u64, bot: str = "" }
 
 /// Telegram as the commands see it.
 pub shareable service Tg {
@@ -153,6 +153,21 @@ priv fn bump(mut marks: Map<i64, u64>, id: i64) {
     if id != 0 { marks.insert(0, (marks.get_cloned(0) ?? 0) + 1) }
 }
 
+/// Keeps the presses on a bot's buttons, until whoever sent the message takes theirs.
+pub fn gather_presses(mut presses: Vec<Press>, update: opentg.tl.Value) {
+    if update.is("updateShort") {
+        if update.at("update") is .Some(u) { keep_press(mut presses, u) }
+    } else {
+        for u in update.list("updates") { keep_press(mut presses, u) }
+    }
+}
+
+priv fn keep_press(mut presses: Vec<Press>, u: opentg.tl.Value) {
+    if !u.is("updateBotCallbackQuery") { return }
+    if presses.len() >= PRESSES { presses.drop_front(PRESSES / 2) }
+    presses.push(Press { query: u.num("query_id"), user: u.num("user_id"), data: u.bin("data") })
+}
+
 // ---- the connected client
 
 priv struct State {
@@ -163,50 +178,65 @@ priv struct State {
     others: Vec<opentg.mt.Conn>
     peers: Map<i64, Peer>
     marks: Map<i64, u64>
+    presses: Vec<Press>
     listeners: u64
     ceiling: Ceiling
     settings: Settings
 }
 
-pub struct Handle { priv state: Mutex<State>, priv screen: opentg.approval.Window }
+/// A press on a button of a bot's message.
+pub struct Press { query: i64, user: i64, data: Vec<u8> }
 
-pub fn Handle.new(app_id: i64, move home: opentg.mt.Conn, move settings: Settings, move screen: opentg.approval.Window) -> Handle {
-    Handle {
-        screen,
+const PRESSES: u64 = 100
+
+/// One account's connection to Telegram.
+pub struct Link { priv state: Mutex<State> }
+
+/// The account the commands act for, and who is asked before a write: the one bot when there is one, a window otherwise.
+pub struct Handle { link: Link, screen: opentg.approval.Window, bots: Vec<opentg.phone.Bot> }
+
+pub fn Handle.close(move h: Handle) needs { std.sys.Net } {
+    let Handle { link, bots, .. } = h
+    link.close()
+    bots.drain_with { move b => b.close() }
+}
+
+pub fn Link.new(app_id: i64, move home: opentg.mt.Conn, move settings: Settings) -> Link {
+    Link {
         state: Mutex.new(State {
             schema: opentg.tl.Schema.load(), app: opentg.mt.App { id: app_id, version: opentg.VERSION }, home, others: [],
-            peers: Map.new(), marks: Map.new(), listeners: 0, ceiling: Ceiling.new(), settings,
+            peers: Map.new(), marks: Map.new(), presses: [], listeners: 0, ceiling: Ceiling.new(), settings,
         }),
     }
 }
 
 /// Remembers a user or chat given on its own.
-pub fn Handle.learn(h: Handle, v: opentg.tl.Value) {
+pub fn Link.learn(h: Link, v: opentg.tl.Value) {
     if parse_peer(v) is .Some(p) { h.state.with { mut s => s.peers.insert(p.id, p.clone()) } }
 }
 
 /// Asks for updates from here on, without a request of its own: a login waits for the one that says it was scanned.
-pub fn Handle.count_updates(h: Handle) { h.state.with { mut s => s.listeners += 1 } }
+pub fn Link.count_updates(h: Link) { h.state.with { mut s => s.listeners += 1 } }
 
 /// How many times a login code was scanned.
-pub fn Handle.scans(h: Handle) -> u64 { h.state.with { mut s => s.marks.get_cloned(0) ?? 0 } }
+pub fn Link.scans(h: Link) -> u64 { h.state.with { mut s => s.marks.get_cloned(0) ?? 0 } }
 
-pub fn Handle.set_me(h: Handle, me: str) { h.state.with { mut s => s.settings.me = me.clone() } }
+pub fn Link.set_me(h: Link, me: str) { h.state.with { mut s => s.settings.me = me.clone() } }
 
 /// The key and address of the account's own data center, to save after a login.
-pub fn Handle.home(h: Handle) -> (opentg.mt.Server, Vec<u8>) {
+pub fn Link.home(h: Link) -> (opentg.mt.Server, Vec<u8>) {
     h.state.with { mut s => (s.home.server.clone(), s.home.key.clone()) }
 }
 
-pub fn Handle.close(move h: Handle) needs { std.sys.Net } {
-    let Handle { state, .. } = h
+pub fn Link.close(move h: Link) needs { std.sys.Net } {
+    let Link { state } = h
     let s = Mutex.into_inner(move state)
     s.home.close()
     for c in mut s.others { c.close() }
 }
 
 /// Moves to another data center, where a login belongs: a new key, no session yet.
-pub fn Handle.move_to(h: Handle, dc: i64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { opentg.Failed } {
+pub fn Link.move_to(h: Link, dc: i64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { opentg.Failed } {
     let done: Result<(), opentg.mt.Trouble> = h.state.with { mut s => try s.go(dc) }
     if done is .Err(e) { fail opentg.Failed { message: why(e) } }
 }
@@ -251,6 +281,7 @@ priv fn State.once(mut s: State, dc: i64, query: opentg.tl.Value) -> opentg.tl.V
 priv fn State.count(mut s: State) {
     for u in s.home.updates {
         count_arrivals(mut s.marks, u)
+        gather_presses(mut s.presses, u)
         remember(mut s.peers, u)
     }
     s.home.updates.clear()
@@ -279,7 +310,7 @@ const PATIENCE: u64 = 10
 /// Files are many requests: Telegram slows them down and expects the client to wait.
 const FILE_PATIENCE: u64 = 300
 
-pub fn Handle.invoke(h: Handle, dc: i64, query: opentg.tl.Value) -> opentg.tl.Value needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { opentg.Failed } {
+pub fn Link.invoke(h: Link, dc: i64, query: opentg.tl.Value) -> opentg.tl.Value needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { opentg.Failed } {
     let patience = if query.name().starts_with("upload.") { FILE_PATIENCE } else { PATIENCE }
     let lost = false
     let tries: u64 = 0
@@ -314,7 +345,7 @@ pub fn Handle.invoke(h: Handle, dc: i64, query: opentg.tl.Value) -> opentg.tl.Va
     }
 }
 
-pub fn Handle.listen(h: Handle, on: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { opentg.Failed } {
+pub fn Link.listen(h: Link, on: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { opentg.Failed } {
     if on {
         h.state.with { mut s => s.listeners += 1 }
         // The first request that is not "without updates" subscribes the session.
@@ -328,7 +359,7 @@ pub fn Handle.listen(h: Handle, on: bool) needs { std.sys.Net, std.sys.Poll, std
     }
 }
 
-pub fn Handle.pause(h: Handle, ns: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+pub fn Link.pause(h: Link, ns: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     let fd = h.state.with { mut s => s.home.fd }
     // Waited for without the lock, so that other calls go on.
     if fd < 0 || !opentg.mt.ready(fd, ns) {
@@ -341,24 +372,43 @@ pub fn Handle.pause(h: Handle, ns: u64) needs { std.sys.Net, std.sys.Poll, std.s
     }
 }
 
+/// The presses made with one of these buttons' data.
+pub fn Link.take_presses(h: Link, wanted: [Vec<u8>]) -> Vec<Press> {
+    h.state.with { mut s =>
+        let out: Vec<Press> = []
+        let rest: Vec<Press> = []
+        for p in s.presses { if std.slice.any(wanted, { w => w == p.data }) { out.push(p.clone()) } else { rest.push(p.clone()) } }
+        s.presses = rest
+        out
+    }
+}
+
+pub fn Link.connected(h: Link) -> bool { h.state.with { mut s => s.home.fd >= 0 } }
+pub fn Link.peer(h: Link, id: i64) -> Option<Peer> { h.state.with { mut s => s.peers.get_cloned(id) } }
+pub fn Link.arrivals(h: Link, id: i64) -> u64 { h.state.with { mut s => s.marks.get_cloned(id) ?? 0 } }
+
+priv fn Handle.ask(h: Handle, a: opentg.approval.Approval) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { opentg.Failed } {
+    if h.bots.is_empty() { opentg.approval.ask_in(a, h.screen)? } else { h.bots[0].ask(a)? }
+}
+
 pub layer Tg.Live(h: Handle): Tg needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
-    fn invoke(dc: i64, query: opentg.tl.Value) -> opentg.tl.Value fails { opentg.Failed } { h.invoke(dc, query)? }
-    fn peer(id: i64) -> Option<Peer> { h.state.with { mut s => s.peers.get_cloned(id) } }
+    fn invoke(dc: i64, query: opentg.tl.Value) -> opentg.tl.Value fails { opentg.Failed } { h.link.invoke(dc, query)? }
+    fn peer(id: i64) -> Option<Peer> { h.link.peer(id) }
     fn contacts() -> Vec<Peer> fails { opentg.Failed } {
-        let v = h.invoke(0, opentg.tl.obj("contacts.getContacts", [opentg.tl.int("hash", 0)]))?
+        let v = h.link.invoke(0, opentg.tl.obj("contacts.getContacts", [opentg.tl.int("hash", 0)]))?
         let out: Vec<Peer> = []
         for u in v.list("users") { if parse_peer(u) is .Some(p) { out.push(p.clone()) } }
         out
     }
-    fn settings() -> Settings { h.state.with { mut s => s.settings.clone() } }
-    fn listen(on: bool) fails { opentg.Failed } { h.listen(on)? }
-    fn arrivals(id: i64) -> u64 { h.state.with { mut s => s.marks.get_cloned(id) ?? 0 } }
-    fn pause(ns: u64) { h.pause(ns) }
-    fn ask(a: opentg.approval.Approval) -> bool fails { opentg.Failed } { opentg.approval.ask_in(a, h.screen)? }
+    fn settings() -> Settings { h.link.state.with { mut s => s.settings.clone() } }
+    fn listen(on: bool) fails { opentg.Failed } { h.link.listen(on)? }
+    fn arrivals(id: i64) -> u64 { h.link.arrivals(id) }
+    fn pause(ns: u64) { h.link.pause(ns) }
+    fn ask(a: opentg.approval.Approval) -> bool fails { opentg.Failed } { h.ask(a)? }
     fn reserve(n: u64) -> u64 fails { opentg.Failed } {
         let now = std.sys.Clock.now()
-        let got: Result<u64, opentg.Failed> = h.state.with { mut s => try s.ceiling.reserve(n, now) }
+        let got: Result<u64, opentg.Failed> = h.link.state.with { mut s => try s.ceiling.reserve(n, now) }
         match move got { .Ok(slot) => slot, .Err(e) => fail e }
     }
-    fn release(slot: u64) { h.state.with { mut s => s.ceiling.release(slot) } }
+    fn release(slot: u64) { h.link.state.with { mut s => s.ceiling.release(slot) } }
 }

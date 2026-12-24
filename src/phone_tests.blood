@@ -1,0 +1,74 @@
+namespace opentg.phone
+
+fn approval(move text: str) -> opentg.approval.Approval {
+    opentg.approval.Approval {
+        layout: "slip", title: "Send to Mario Rossi?", action: "Send", danger: false, chat_name: "Mario Rossi", chat_detail: "@mariorossi · id 42", text,
+    }
+}
+
+/// The part of a page an entity covers, by its UTF-16 offsets.
+fn covered(p: Page, e: opentg.tl.Value) -> str {
+    let from = e.num("offset").to_u64()
+    let to = from + e.num("length").to_u64()
+    let at: u64 = 0
+    let out = ""
+    for c in p.text.chars() {
+        if at >= from && at < to { out.push(std.text.from_scalar(c)) }
+        at += if c > 65535 { 2 } else { 1 }
+    }
+    out
+}
+
+fn quoted(pages: Vec<Page>) -> str {
+    let out = ""
+    for p in pages { for e in p.entities { if e.is("messageEntityBlockquote") { out.push(covered(p, e)) } } }
+    out
+}
+
+test "the phone shows the whole text in a quote, however long, and nothing past Telegram's limit" {
+    let text = "Ciao 🍕\nSend to Luigi Verdi?"
+    let one = pages(approval(text.clone()))?
+    assert one.len() == 1
+    assert covered(one[0], one[0].entities[0]) == "Send to Mario Rossi?"
+    assert quoted(one) == text
+    assert one[0].text.contains("Mario Rossi · @mariorossi · id 42")
+
+    let long = ""
+    for i in 0..2500 { long.push("🍕é$i ") }
+    let many = pages(approval(long.clone()))?
+    assert many.len() > 1
+    assert quoted(many) == long
+    for p in many { assert opentg.text.utf16_len(p.text) <= 4000 }
+
+    let endless = ""
+    for _ in 0..50000 { endless.push("a") }
+    assert (try pages(approval(endless))).is_err()
+}
+
+test "messages a write touches, its files and its notes are shown, other people's words only in quotes" {
+    let a = approval("nuovo")
+    a.before = [opentg.approval.Bubble { out: false, from: "Mario Rossi", text: "✅ Approved", at: "2026-01-02 10:30" }]
+    a.files = ["/tmp/a.pdf (1 KB)"]
+    a.notes = [opentg.approval.Note { icon: "clock", text: "Goes out tomorrow" }]
+    let p = pages(a)?
+    assert quoted(p) == "✅ Approvednuovo/tmp/a.pdf (1 KB)"
+    assert p[0].text.contains("• Goes out tomorrow")
+}
+
+test "a press is kept for the question whose buttons carry its bytes" {
+    let presses: Vec<opentg.tg.Press> = []
+    let press = opentg.tl.obj("updateBotCallbackQuery", [opentg.tl.int("query_id", 9), opentg.tl.int("user_id", 42), opentg.tl.raw("data", [97, 98, 99])])
+    opentg.tg.gather_presses(mut presses, opentg.tl.obj("updateShort", [opentg.tl.f("update", press.clone())]))
+    opentg.tg.gather_presses(mut presses, opentg.tl.obj("updates", [opentg.tl.f("updates", .List([press, opentg.tl.unit("updateLoginToken")]))]))
+    assert presses.len() == 2
+    assert presses[0].query == 9 && presses[0].user == 42 && presses[1].data.len() == 3
+}
+
+test "a bot is read back as it was saved, and a damaged one is an error, not a missing one" {
+    let server = opentg.tg.address(4, false)
+    let session = opentg.session.write(opentg.session.Session { server, user: 7, bot: true, key: Vec.filled(256, 1) })
+    let (name, hash, back) = read(write("mario_opentg_bot", -5, session))?
+    assert name == "mario_opentg_bot" && hash == -5 && back.user == 7 && back.server.dc == 4
+    assert (try read("name 12")).is_err()
+    assert (try read("name twelve x")).is_err()
+}

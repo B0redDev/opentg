@@ -1,0 +1,279 @@
+// Asking on the user's phone: a bot of their own shows the write, with a button to approve and one to deny.
+// Telegram says who pressed, so only the user's own account counts. The request that presses a button
+// (messages.getBotCallbackAnswer) is left out of tools/schema.mjs on purpose: opentg must not be able to make it.
+namespace opentg.phone
+
+/// `to` is the user, as the bot sees them.
+pub struct Bot { name: str, priv to: opentg.tg.Peer, priv link: opentg.tg.Link }
+
+priv fn failed(message: str) -> opentg.Failed { opentg.requests.failed(message) }
+
+const SECOND: u64 = 1_000_000_000
+/// A phone may be in another room: longer than a window waits, shorter than a call may take.
+const PATIENCE: u64 = 300
+/// Often enough that the connection stays open while nobody answers.
+const ALIVE: u64 = 25 * SECOND
+/// A press this soon was meant for whatever was on the screen before.
+const TOO_SOON: u64 = SECOND
+/// UTF-16 units of one message: Telegram takes 4096, and the outcome is added at the end.
+const ROOM: u64 = 3900
+const MOST_PAGES: u64 = 10
+const GLIMPSE: u64 = 200
+
+// ---- saved form
+
+/// The bot as the store keeps it: its name, the user's access hash as the bot sees it, its session.
+priv fn write(name: str, hash: i64, session: str) -> str { "$name $hash $session" }
+
+priv fn read(saved: str) -> (str, i64, opentg.session.Session) fails { opentg.Failed } {
+    let words = saved.split(" ")
+    let wrong = "The saved bot is damaged: run `opentg setup --ask phone` again."
+    if words.len() != 3 { fail failed(wrong) }
+    let .Some(hash) = (try std.num.parse_i64(words[1])).ok() else { fail failed(wrong) }
+    (words[0].clone(), hash, opentg.session.read(words[2])?)
+}
+
+/// The saved bot, which asks the user `user`; none when nothing is saved. It connects at the first question.
+pub fn open(saved: str, app_id: i64, user: i64) -> Vec<Bot> fails { opentg.Failed } {
+    if saved.is_empty() { return Vec.new_linear() }
+    let (name, hash, s) = read(saved)?
+    let bots: Vec<Bot> = Vec.new_linear()
+    bots.push_linear(Bot { name, to: owner(user, hash), link: opentg.tg.Link.new(app_id, opentg.mt.Conn.new(s.server, s.key), opentg.login.nobody()) })
+    bots
+}
+
+priv fn owner(id: i64, hash: i64) -> opentg.tg.Peer {
+    opentg.tg.Peer { id, kind: "user", name: "", username: "", myself: false, forum: false, hash, min: false }
+}
+
+pub fn Bot.close(move b: Bot) needs { std.sys.Net } {
+    let Bot { link, .. } = b
+    link.close()
+}
+
+// ---- what the user sees
+
+/// One message: its text and formatting, offsets in UTF-16 units.
+pub struct Page { text: str, entities: Vec<opentg.tl.Value>, priv used: u64 }
+
+priv fn blank() -> Page { Page { text: "", entities: [], used: 0 } }
+
+priv fn Page.add(mut p: Page, text: str, style: str) {
+    let n = opentg.text.utf16_len(text)
+    if !style.is_empty() && n > 0 { p.entities.push(opentg.tl.obj(style, [opentg.tl.int("offset", p.used.to_i64()), opentg.tl.int("length", n.to_i64())])) }
+    p.text.push(text)
+    p.text.push("\n")
+    p.used += n + 1
+}
+
+/// Adds a piece, going on in new messages where it does not fit.
+priv fn put(mut pages: Vec<Page>, text: str, style: str) {
+    let n = opentg.text.utf16_len(text)
+    if pages[pages.len() - 1].used + n + 1 <= ROOM {
+        pages[pages.len() - 1].add(text, style)
+        return
+    }
+    if n + 1 <= ROOM {
+        pages.push(blank())
+        pages[pages.len() - 1].add(text, style)
+        return
+    }
+    let part = ""
+    let size: u64 = 0
+    for c in text.chars() {
+        let width: u64 = if c > 65535 { 2 } else { 1 }
+        if pages[pages.len() - 1].used + size + width + 1 > ROOM {
+            if size > 0 { pages[pages.len() - 1].add(part, style) }
+            pages.push(blank())
+            part = ""
+            size = 0
+        }
+        part.push(std.text.from_scalar(c))
+        size += width
+    }
+    if size > 0 { pages[pages.len() - 1].add(part, style) }
+}
+
+const BOLD: str = "messageEntityBold"
+const QUOTE: str = "messageEntityBlockquote"
+
+/// The write as messages. What other people or the agent wrote is always inside a quote, so it cannot pass for
+/// opentg's own words; the text that would go out is there whole, the messages it touches as a glimpse.
+pub fn pages(a: opentg.approval.Approval) -> Vec<Page> fails { opentg.Failed } {
+    let all: Vec<Page> = [blank()]
+    put(mut all, a.title, BOLD)
+    put(mut all, "${a.chat_name} · ${a.chat_detail}", "")
+    let touched = a.before.clone()
+    for b in a.subject { touched.push(b.clone()) }
+    for b in touched {
+        put(mut all, "${b.from}, ${b.at}:", "")
+        put(mut all, if b.text.is_empty() { "(no text)" } else { opentg.text.clip(b.text, GLIMPSE) }, QUOTE)
+    }
+    if !a.text.is_empty() {
+        if !touched.is_empty() { put(mut all, "The new text:", "") }
+        put(mut all, a.text, QUOTE)
+    }
+    if !a.files.is_empty() {
+        put(mut all, if a.files.len() == 1 { "1 file:" } else { "${a.files.len()} files:" }, "")
+        for f in a.files { put(mut all, f, QUOTE) }
+    }
+    for n in a.notes { put(mut all, "• ${n.text}", "") }
+    if all.len() > MOST_PAGES { fail failed("This is too long to show on the phone: nothing was done.") }
+    all
+}
+
+priv fn button(text: str, data: [u8], style: str) -> opentg.tl.Value {
+    opentg.tl.obj("keyboardInlineButton", [
+        opentg.tl.f("style", opentg.tl.obj("keyboardButtonStyle", [opentg.tl.yes(style, true)])), opentg.tl.text("text", text),
+        opentg.tl.f("type", opentg.tl.obj("inlineButtonTypeCallback", [opentg.tl.raw("data", data)])),
+    ])
+}
+
+// ---- asking
+
+priv fn Bot.send(b: Bot, p: Page, keys: Option<opentg.tl.Value>) -> i64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { opentg.Failed } {
+    let fields: Vec<opentg.tl.Field> = [
+        opentg.tl.yes("no_webpage", true), opentg.tl.f("peer", opentg.tg.input_peer(b.to)), opentg.tl.text("message", p.text),
+        opentg.tl.int("random_id", opentg.requests.random_id()?), opentg.tl.f("entities", .List(p.entities.clone())),
+    ]
+    if keys is .Some(k) { fields.push(opentg.tl.f("reply_markup", k.clone())) }
+    let ids = opentg.requests.made(b.link.invoke(0, opentg.tl.obj("messages.sendMessage", fields))?)?
+    ids[0]
+}
+
+/// Shows the write on the phone and waits for the user's press. No answer is a no.
+pub fn Bot.ask(b: Bot, a: opentg.approval.Approval) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { opentg.Failed } {
+    let all = pages(a)?
+    let secret = try { std.sys.Random.bytes(32)? } catch { std.os.Errno { .. } => fail failed("The system gave no random bytes: nothing was done.") }
+    // Only this question's buttons carry these bytes: a press on an older one answers nothing.
+    let wanted: Vec<Vec<u8>> = [opentg.crypto.cat([secret.view_of()[0..16]]), opentg.crypto.cat([secret.view_of()[16..32]])]
+    let why = "The question did not reach your phone, so nothing was done"
+    // Listening first, or a quick press goes unnoticed.
+    if (try b.link.listen(true)) is .Err(e) {
+        let _ = try b.link.listen(false)
+        fail failed("$why: ${e.message}")
+    }
+    let asked = try b.question(a, all, wanted)
+    let _ = try b.link.listen(false)
+    match move asked { .Ok(yes) => yes, .Err(e) => fail failed("$why: ${e.message}") }
+}
+
+priv fn Bot.question(b: Bot, a: opentg.approval.Approval, all: Vec<Page>, wanted: Vec<Vec<u8>>) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { opentg.Failed } {
+    let last = all.len() - 1
+    for i in 0..last { let _ = b.send(all[i], .None)? }
+    let row = opentg.tl.obj("keyboardInlineButtonRow", [opentg.tl.f("buttons", .List([
+        button("Deny", wanted[1], if a.danger { "bg_success" } else { "bg_danger" }), button(a.action, wanted[0], if a.danger { "bg_danger" } else { "bg_success" }),
+    ]))])
+    let id = b.send(all[last], .Some(opentg.tl.obj("replyInlineMarkup", [opentg.tl.f("rows", .List([row]))])))?
+
+    let shown = std.sys.Clock.now()
+    let end = shown + PATIENCE * SECOND
+    let checked = shown
+    let verdict: Option<bool> = .None
+    while verdict is .None && std.sys.Clock.now() < end && !std.tasks.scope_cancelled() {
+        for p in b.link.take_presses(wanted) {
+            if verdict is .Some(_) { continue }
+            let mine = p.user == b.to.id
+            let early = std.sys.Clock.now() - shown < TOO_SOON
+            if mine && !early { verdict = .Some(p.data == wanted[0]) }
+            // Telegram shows the button as waiting until it hears back.
+            let said = if !mine { "This is not yours to answer." } else if early { "That was quick: read it, then press again." } else { "" }
+            let _ = try b.link.invoke(0, opentg.tl.obj("messages.setBotCallbackAnswer", [
+                opentg.tl.int("query_id", p.query), opentg.tl.text("message", said), opentg.tl.int("cache_time", 0),
+            ]))
+        }
+        if verdict is .Some(_) { break }
+        b.link.pause(SECOND / 4)
+        if !b.link.connected() || std.sys.Clock.now() - checked > ALIVE {
+            // Also opens a connection that broke; a question on the phone outlives it.
+            let _ = try b.link.invoke(0, opentg.tl.unit("updates.getState"))
+            checked = std.sys.Clock.now()
+        }
+    }
+
+    // The buttons go away with the answer. What was decided stands even when this edit fails.
+    let done = all[last].clone()
+    done.add(match verdict { .Some(yes) => if yes { "✅ Approved" } else { "❌ Denied" }, .None => "⌛ No answer: nothing was done" }, BOLD)
+    let _ = try b.link.invoke(0, opentg.tl.obj("messages.editMessage", [
+        opentg.tl.yes("no_webpage", true), opentg.tl.f("peer", opentg.tg.input_peer(b.to)), opentg.tl.int("id", id),
+        opentg.tl.text("message", done.text), opentg.tl.f("entities", .List(done.entities)),
+    ]))
+    verdict ?? false
+}
+
+// ---- setting it up
+
+/// Walks the user through making a bot and linking it to their phone; answers what the store keeps.
+pub fn pair(app_id: i64, app_hash: str, user: i64) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio, std.sys.Tty } fails { opentg.Failed } {
+    opentg.term.say("\nA bot of your own will ask you on your phone. In Telegram, write /newbot to @BotFather, give it any name,\nand paste here the token it answers with. The token is not kept.")
+    let token = opentg.term.ask("Bot token:", true)?
+    if !token.contains(":") || token.contains(" ") { fail failed("That is not a bot token: it looks like 123456:ABC…") }
+    let link = opentg.tg.Link.new(app_id, opentg.mt.Conn.new(opentg.login.first(), []), opentg.login.nobody())
+    let made = try enter(link, app_id, app_hash, token, user)
+    let (server, key) = link.home()
+    match move made {
+        .Err(e) => {
+            link.close()
+            fail e
+        }
+        .Ok(me) => {
+            let session = opentg.session.write(opentg.session.Session { server, user: me.bot, bot: true, key })
+            let b = Bot { name: me.name.clone(), to: owner(user, me.hash), link }
+            // A real question now, rather than the first time an agent writes.
+            let ok = try b.ask(opentg.approval.Approval {
+                layout: "slip", title: "Ask you here before writing as you?", action: "Yes", danger: false, chat_name: "opentg", chat_detail: "phone approval",
+                text: "Before a message goes out as you, this bot shows it here and waits for your press.",
+            })
+            b.close()
+            match move ok { .Ok(yes) => if !yes { fail failed("You did not approve it: nothing changed.") }, .Err(e) => fail e }
+            opentg.term.say("From now on @${me.name} asks you on your phone.")
+            write(me.name, me.hash, session)
+        }
+    }
+}
+
+priv struct Met { bot: i64, name: str, hash: i64 }
+
+/// Logs the bot in and waits for the user to open it: a bot cannot write first.
+priv fn enter(link: opentg.tg.Link, app_id: i64, app_hash: str, token: str, user: i64) -> Met needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio } fails { opentg.Failed } {
+    link.move_to(opentg.login.first().dc)?
+    let request = opentg.tl.obj("auth.importBotAuthorization", [
+        opentg.tl.int("flags", 0), opentg.tl.int("api_id", app_id), opentg.tl.text("api_hash", app_hash), opentg.tl.text("bot_auth_token", token),
+    ])
+    let entered = match try link.invoke(0, request) {
+        .Ok(v) => v.clone()
+        .Err(e) => {
+            if e.message.contains("ACCESS_TOKEN") { fail failed("Telegram does not know this bot token: copy it again from @BotFather.") }
+            let .Some(dc) = opentg.login.migrates(e.message) else { fail failed(e.message) }
+            link.move_to(dc)?
+            link.invoke(0, request)?
+        }
+    }
+    let .Some(u) = entered.at("user") else { fail failed("Telegram did not say which bot this is: try again.") }
+    let .Some(me) = opentg.tg.parse_peer(u) else { fail failed("Telegram did not say which bot this is: try again.") }
+
+    link.listen(true)?
+    let mark = link.arrivals(user)
+    let address = "https://t.me/${me.username}?start=opentg"
+    opentg.term.say("\nNow open the bot on your phone and press Start:\n\n${opentg.qr.render(address)}\n$address\n")
+    let end = std.sys.Clock.now() + PATIENCE * SECOND
+    let checked = std.sys.Clock.now()
+    while link.arrivals(user) == mark {
+        if std.sys.Clock.now() >= end { fail failed("Nobody pressed Start in 5 minutes: run it again when you have your phone.") }
+        link.pause(SECOND / 4)
+        if !link.connected() || std.sys.Clock.now() - checked > ALIVE {
+            let _ = try link.invoke(0, opentg.tl.unit("updates.getState"))
+            checked = std.sys.Clock.now()
+        }
+    }
+    let hash: i64 = 0
+    if link.peer(user) is .Some(p) { if !p.min { hash = p.hash } }
+    if hash == 0 {
+        // Telegram lets a bot name with no hash whoever has written to it.
+        let found = link.invoke(0, opentg.tl.obj("users.getUsers", [opentg.tl.f("id", .List([
+            opentg.tl.obj("inputUser", [opentg.tl.int("user_id", user), opentg.tl.int("access_hash", 0)]),
+        ]))]))?
+        for x in found.items() { hash = x.num("access_hash") }
+    }
+    Met { bot: me.id, name: me.username.clone(), hash }
+}

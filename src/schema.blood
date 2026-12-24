@@ -1792,6 +1792,7 @@ auth.signIn 8d52a951 flags:# phone_number:s phone_code_hash:s phone_code:0/0?s e
 auth.logOut 3e72ba19
 auth.exportAuthorization e5bfffcd dc_id:i
 auth.importAuthorization a57a7dad id:l bytes:b
+auth.importBotAuthorization 67a3ff2c flags:i api_id:i api_hash:s bot_auth_token:s
 auth.checkPassword d18b4d16 password:X
 auth.exportLoginToken b7e085fe api_id:i api_hash:s except_ids:Vl
 auth.importLoginToken 95ac5ce4 token:b
@@ -1809,6 +1810,7 @@ messages.sendMedia 330e77f flags:# silent:0/5?t background:0/6?t clear_draft:0/7
 messages.forwardMessages 13704a7c flags:# silent:0/5?t background:0/6?t with_my_score:0/8?t drop_author:0/11?t drop_media_captions:0/12?t noforwards:0/14?t allow_paid_floodskip:0/19?t from_ephemeral:0/25?t from_peer:X id:Vi random_id:Vl to_peer:X top_msg_id:0/9?i reply_to:0/22?X schedule_date:0/10?i schedule_repeat_period:0/24?i send_as:0/13?X quick_reply_shortcut:0/17?X effect:0/18?l video_timestamp:0/20?i allow_paid_stars:0/21?l suggested_post:0/23?X
 messages.searchGlobal 6126a43c flags:# broadcasts_only:0/1?t groups_only:0/2?t users_only:0/3?t folder_id:0/0?i community:0/4?X q:s filter:X min_date:i max_date:i offset_rate:i offset_peer:X offset_id:i limit:i
 messages.editMessage b106e66c flags:# no_webpage:0/1?t invert_media:0/16?t peer:X id:i message:0/11?s media:0/14?X reply_markup:0/2?X entities:0/3?VX schedule_date:0/15?i schedule_repeat_period:0/18?i quick_reply_shortcut_id:0/17?i rich_message:0/23?X
+messages.setBotCallbackAnswer d58f130a flags:# alert:0/1?t query_id:l message:0/0?s url:0/2?s cache_time:i
 messages.getPeerDialogs e470bcfd peers:VX
 messages.saveDraft ad0fa15c flags:# no_webpage:0/1?t invert_media:0/6?t reply_to:0/4?X peer:X message:s entities:0/3?VX media:0/5?X effect:0/7?l suggested_post:0/8?X rich_message:0/9?X
 messages.uploadMedia 14967978 flags:# business_connection_id:0/0?s peer:X media:X

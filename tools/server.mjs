@@ -1,4 +1,6 @@
 // A Telegram on this machine, made of mtcute's own serializer and cipher, to try the whole opentg binary without an account.
+// PRESS=1:approve,99:deny adds the user's bot, and presses these buttons as these users, one every two seconds;
+// `early` presses at once, `cut` drops the connection.
 // usage: bun tools/server.mjs <folder with node_modules> <OPENTG_HOME to prepare>
 // It misbehaves on purpose: a wrong salt first, answers in containers and gzip, a connection cut in the middle.
 import { resolve } from 'node:path'
@@ -42,7 +44,21 @@ let uploaded = 0
 const log = (...what) => console.log(...what)
 const dialog = () => ({ _: 'dialog', peer, topMessage: history[0].id, readInboxMaxId: 1, readOutboxMaxId: 0, unreadCount: unread, unreadMentionsCount: 0, unreadReactionsCount: 0, unreadPollVotesCount: 0, notifySettings: { _: 'peerNotifySettings' } })
 const page = messages => ({ _: 'messages.messages', messages, topics: [], ...none, users: [mario] })
+const push = update => { for (const c of sockets) if (c.updates && c.session) c.send(raw({ _: 'updateShort', update, date: now() })) }
+let asked = 0
+const press = async (id, markup) => {
+  const [deny, approve] = markup.rows[0].buttons
+  for (const one of (process.env.PRESS ?? '').split(',').filter(Boolean)) {
+    if (one !== 'early') await new Promise(done => setTimeout(done, 2000))
+    if (one === 'cut') { for (const c of sockets) if (c.updates) c.socket.destroy(); continue }
+    const [user, button] = one === 'early' ? ['1', 'approve'] : one.split(':')
+    push({ _: 'updateBotCallbackQuery', queryId: L(++asked), userId: Number(user), peer: { _: 'peerUser', userId: 1 }, msgId: id, chatInstance: L(1), data: (button === 'approve' ? approve : deny).type.data })
+  }
+}
 const answers = {
+  'auth.logOut': () => ({ _: 'auth.loggedOut' }),
+  'messages.setBotCallbackAnswer': q => (log('ANSWERED', String(q.queryId), q.message), true),
+  'messages.editMessage': q => (log('EDITED', q.message.trim().split('\n').at(-1)), { _: 'updates', updates: [], ...none, date: now(), seq: 0 }),
   'users.getUsers': () => [me],
   'contacts.getContacts': () => ({ _: 'contacts.contacts', contacts: [], savedCount: 0, users: [mario] }),
   'messages.getDialogs': q => (q.offsetId ? { _: 'messages.dialogs', dialogs: [], messages: [], ...none } : { _: 'messages.dialogs', dialogs: [dialog()], messages: [history[0]], chats: [], users: [mario] }),
@@ -52,6 +68,10 @@ const answers = {
   'updates.getState': () => ({ _: 'updates.state', pts: 1, qts: 1, date: 1, seq: 1, unreadCount: 0 }),
   'messages.sendMessage': q => {
     const id = history[0].id + 1
+    if (q.replyMarkup) {
+      log('ASKED', JSON.stringify(q.message), q.entities.map(e => `${e._}@${e.offset}+${e.length}`).join(' '))
+      press(id, q.replyMarkup)
+    }
     history.unshift({ _: 'message', out: true, id, peerId: peer, date: now(), message: q.message })
     return { _: 'updateShortSentMessage', out: true, id, pts: 1, ptsCount: 1, date: now() }
   },
@@ -160,7 +180,9 @@ createServer(socket => {
   const main = { id: 2, ipAddress: '127.0.0.1', port: this.address().port }
   mkdirSync(home, { recursive: true, mode: 0o700 })
   writeFileSync(`${home}/config.json`, JSON.stringify({ store: { kind: 'file' }, window: 'slip', agents: [] }))
-  writeFileSync(`${home}/secrets.json`, JSON.stringify({ apiId: 1, apiHash: 'x', session: writeStringSession({ version: 3, primaryDcs: { main, media: main }, self: { userId: 1, isBot: false }, authKey: key }), writes: process.env.WRITES ?? 'agent' }), { mode: 0o600 })
+  const session = isBot => writeStringSession({ version: 3, primaryDcs: { main, media: main }, self: { userId: 1, isBot }, authKey: key })
+  const bot = process.env.PRESS === undefined ? undefined : `owner_opentg_bot 5 ${session(true)}`
+  writeFileSync(`${home}/secrets.json`, JSON.stringify({ apiId: 1, apiHash: 'x', session: session(false), writes: process.env.WRITES ?? 'agent', bot }), { mode: 0o600 })
   log('READY')
 })
 function readersOf() { return readersWithMethods }

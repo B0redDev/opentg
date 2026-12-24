@@ -235,7 +235,7 @@ priv fn worded(mut fields: Vec<opentg.tl.Field>, b: Body) {
 }
 
 /// The ids of the messages an answer says are new.
-priv fn made(v: opentg.tl.Value) -> Vec<i64> fails { opentg.Failed } {
+pub fn made(v: opentg.tl.Value) -> Vec<i64> fails { opentg.Failed } {
     if v.is("updateShortSentMessage") { return [v.num("id")] }
     let out: Vec<i64> = []
     for u in v.list("updates") {

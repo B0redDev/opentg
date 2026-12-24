@@ -1,0 +1,6 @@
+namespace opentg.tl
+
+test "opentg can answer a press on its bot's button, and has no request that makes one" {
+    assert SCHEMA.contains("\nmessages.setBotCallbackAnswer ")
+    assert !SCHEMA.contains("\nmessages.getBotCallbackAnswer ")
+}

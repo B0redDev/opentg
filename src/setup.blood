@@ -201,7 +201,10 @@ pub fn doctor() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.
     checks.push(Check { ok: status.is_some(), what: running, fix: "`opentg setup` logs in; any command starts the daemon" })
 
     let policy = if status.is_some() { opentg.rpc.ask("policy", false) ?? "" } else { "" }
-    let shown = if policy == "dialog" {
+    let bot = if status.is_some() { opentg.rpc.ask("bot", false) ?? "" } else { "" }
+    let shown = if policy == "dialog" && bot != "" {
+        "opentg asks you on your phone, through @$bot, before a write"
+    } else if policy == "dialog" {
         "${policy_text(policy)} (${config.window})"
     } else if policy == "agent" || policy == "draft" || policy == "readonly" {
         policy_text(policy)
@@ -248,6 +251,7 @@ struct Flags {
     writes: Option<str>,
     window: Option<str>,
     agents: Option<str>,
+    ask: Option<str>,
     phone: bool,
 }
 
@@ -261,6 +265,7 @@ fn flags(argv: [str]) -> Flags fails { opentg.Failed } {
             opentg.args.Opt { name: "writes" },
             opentg.args.Opt { name: "window" },
             opentg.args.Opt { name: "agents" },
+            opentg.args.Opt { name: "ask" },
             opentg.args.Opt { name: "phone", valued: false },
         ],
         argv,
@@ -273,6 +278,7 @@ fn flags(argv: [str]) -> Flags fails { opentg.Failed } {
         writes: opentg.args.last(got, "writes"),
         window: opentg.args.last(got, "window"),
         agents: opentg.args.last(got, "agents"),
+        ask: opentg.args.last(got, "ask"),
         phone: opentg.args.last(got, "phone").is_some(),
     }
 }
@@ -291,6 +297,10 @@ pub fn setup(argv: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process
     }
     if flags.window is .Some(w) && !(w == "slip" || w == "chat" || w == "corner") {
         fail opentg.Failed { message: "--window takes slip, chat or corner, not \"$w\"." }
+    }
+    if flags.ask is .Some(w) {
+        if w != "phone" && w != "window" { fail opentg.Failed { message: "--ask takes phone or window, not \"$w\"." } }
+        if w == "phone" && !opentg.term.tty() { fail opentg.Failed { message: "Run this in a terminal: it has questions for you." } }
     }
     let existing: Option<opentg.config.Config> = if opentg.config.exists() { .Some(opentg.config.load()?) } else { .None }
     let picked: Option<Vec<str>> = if wiring is .Some(list) {
@@ -364,7 +374,7 @@ pub fn setup(argv: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process
             if saved.api_id == 0 || saved.api_hash == "" {
                 fail opentg.Failed { message: "The saved session has no api_id: run `opentg auth logout`, then `opentg setup`." }
             }
-            secrets.save(opentg.store.Secrets { api_id: saved.api_id, api_hash: saved.api_hash.clone(), session: saved.session.clone(), writes: writes.clone() })?
+            secrets.save(opentg.store.Secrets { api_id: saved.api_id, api_hash: saved.api_hash.clone(), session: saved.session.clone(), writes: writes.clone(), bot: saved.bot.clone() })?
             // The daemon reads the policy and the store when it starts: the one running has the old ones.
             let _ = try opentg.rpc.ask("stop", false)
         }
@@ -381,6 +391,14 @@ pub fn setup(argv: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process
                 opentg.term.say("The session is still in ${old.where_()} too (${e.message}): remove it there by hand.")
             }
         }
+    }
+
+    if flags.ask is .Some(w) {
+        let now = secrets.read()?
+        now.bot = if w == "phone" { opentg.phone.pair(now.api_id, now.api_hash, opentg.session.read(now.session)?.user)? } else { "" }
+        secrets.save(now)?
+        let _ = try opentg.rpc.ask("stop", false)
+        if writes != "dialog" { opentg.term.say("The write policy is \"$writes\": `opentg setup --writes dialog` makes opentg ask before each write.") }
     }
 
     let wired = if wiring is .Some(list) { list.clone() } else { opentg.agents.chosen(picked, opentg.agents.all(home, "omp")) }

@@ -80,11 +80,11 @@ test "the file store keeps the keys of the TypeScript, and forgetting it leaves 
             assert opentg.testing.mode(secrets)? == 384
             assert store.read()?.session == "secret"
 
-            std.sys.write_text(secrets, "{\"apiId\":7,\"apiHash\":\"abc\",\"session\":\"s\",\"writes\":\"agent\"}")?
-            assert store.read()?.writes == "agent"
+            std.sys.write_text(secrets, "{\"apiId\":7,\"apiHash\":\"abc\",\"session\":\"s\",\"writes\":\"agent\",\"bot\":\"b 1 x\"}")?
+            assert store.read()?.writes == "agent" && store.read()?.bot == "b 1 x"
             store.forget()?
             let left = store.read()?
-            assert left.api_id == 7 && left.api_hash == "abc" && left.session == "" && left.writes == ""
+            assert left.api_id == 7 && left.api_hash == "abc" && left.session == "" && left.writes == "" && left.bot == ""
         }
     }
 }

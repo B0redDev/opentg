@@ -9,15 +9,19 @@ const PRODUCTION: i64 = 2
 const SECOND: u64 = 1_000_000_000
 
 /// OPENTG_TEST_DC logs in on Telegram's test servers, whose accounts are apart from the real ones.
-priv fn first() -> opentg.mt.Server needs { std.sys.Env } {
+pub fn first() -> opentg.mt.Server needs { std.sys.Env } {
     let testing = std.sys.Env.var("OPENTG_TEST_DC") is .Some(_)
     let dc = if std.sys.Env.var("OPENTG_TEST_DC") is .Some(n) { (try std.num.parse_i64(n)).ok() ?? PRODUCTION } else { PRODUCTION }
     opentg.tg.address(dc, testing)
 }
 
+/// The settings of a link that runs no command.
+pub fn nobody() -> opentg.tg.Settings {
+    opentg.tg.Settings { me: "", writes: "readonly", window: "slip", transcribe: "", downloads: "", log: "", burst: 0 }
+}
+
 pub fn login(phone: bool, api_id: i64, api_hash: str) -> Login needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio, std.sys.Tty } fails { opentg.Failed } {
-    let settings = opentg.tg.Settings { me: "", writes: "readonly", window: "slip", transcribe: "", downloads: "", log: "", burst: 0 }
-    let h = opentg.tg.Handle.new(api_id, opentg.mt.Conn.new(first(), []), settings, opentg.approval.installed())
+    let h = opentg.tg.Link.new(api_id, opentg.mt.Conn.new(first(), []), nobody())
     let done = try enter(h, phone, api_id, api_hash)
     let (server, key) = h.home()
     h.close()
@@ -30,7 +34,7 @@ pub fn login(phone: bool, api_id: i64, api_hash: str) -> Login needs { std.sys.F
     }
 }
 
-priv fn enter(h: opentg.tg.Handle, phone: bool, api_id: i64, api_hash: str) -> opentg.tl.Value needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio, std.sys.Tty } fails { opentg.Failed } {
+priv fn enter(h: opentg.tg.Link, phone: bool, api_id: i64, api_hash: str) -> opentg.tl.Value needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio, std.sys.Tty } fails { opentg.Failed } {
     h.move_to(first().dc)?
     let entered = if phone { by_phone(h, api_id, api_hash)? } else { by_code(h, api_id, api_hash)? }
     if !entered { password(h)? }
@@ -40,13 +44,13 @@ priv fn enter(h: opentg.tg.Handle, phone: bool, api_id: i64, api_hash: str) -> o
 }
 
 /// The data center an error such as `PHONE_MIGRATE_4` names.
-priv fn migrates(message: str) -> Option<i64> {
+pub fn migrates(message: str) -> Option<i64> {
     let .Some(at) = (try message.find("_MIGRATE_")).ok() else { return .None }
     (try std.num.parse_i64(message[at + 9..])).ok()
 }
 
 /// False when the two-step password is still to be given.
-priv fn by_phone(h: opentg.tg.Handle, api_id: i64, api_hash: str) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio, std.sys.Tty } fails { opentg.Failed } {
+priv fn by_phone(h: opentg.tg.Link, api_id: i64, api_hash: str) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio, std.sys.Tty } fails { opentg.Failed } {
     let typed = opentg.term.ask("Phone number with country code, like +39 333 1234567:", false)?
     let number = ""
     for i in 0..typed.len() { if typed.byte(i) >= '0' && typed.byte(i) <= '9' { number.push(typed[i..i + 1]) } }
@@ -91,7 +95,7 @@ priv fn by_phone(h: opentg.tg.Handle, api_id: i64, api_hash: str) -> bool needs 
 priv fn say(text: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out(text) }
 
 /// False when the two-step password is still to be given.
-priv fn by_code(h: opentg.tg.Handle, api_id: i64, api_hash: str) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { opentg.Failed } {
+priv fn by_code(h: opentg.tg.Link, api_id: i64, api_hash: str) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { opentg.Failed } {
     let request = opentg.tl.obj("auth.exportLoginToken", [opentg.tl.int("api_id", api_id), opentg.tl.text("api_hash", api_hash), opentg.tl.f("except_ids", .List([]))])
     h.count_updates()
     loop {
@@ -122,7 +126,7 @@ priv fn by_code(h: opentg.tg.Handle, api_id: i64, api_hash: str) -> bool needs {
     }
 }
 
-priv fn password(h: opentg.tg.Handle) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio, std.sys.Tty } fails { opentg.Failed } {
+priv fn password(h: opentg.tg.Link) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio, std.sys.Tty } fails { opentg.Failed } {
     loop {
         let typed = opentg.term.ask("Two-step verification password:", true)?
         if typed.is_empty() { fail failed("No password given: run it again to log in.") }

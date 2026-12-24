@@ -20,11 +20,14 @@ pub fn with_client(work: |opentg.tg.Handle| -> ()) needs { std.sys.Env, std.sys.
     let session = opentg.session.read(saved.session)?
     let fallback = if std.sys.which("hex", .AllowScripts).is_some() { "hex transcribe" } else { "" }
     let transcribe = config.transcribe ?? fallback
+    let bots = opentg.phone.open(saved.bot, saved.api_id, session.user)?
     let settings = opentg.tg.Settings {
         me: "", writes: if saved.writes.is_empty() { "dialog" } else { saved.writes.clone() }, window: config.window.clone(), transcribe,
         downloads: opentg.paths.downloads(), log: opentg.paths.writes(), burst: BURST,
+        bot: if bots.is_empty() { "" } else { bots[0].name.clone() },
     }
-    let h = opentg.tg.Handle.new(saved.api_id, opentg.mt.Conn.new(session.server, session.key), settings, opentg.approval.installed())
+    let link = opentg.tg.Link.new(saved.api_id, opentg.mt.Conn.new(session.server, session.key), settings)
+    let h = opentg.tg.Handle { link, screen: opentg.approval.installed(), bots }
     let ready = try prepare(h)
     if ready is .Ok(()) { work(h) }
     h.close()
@@ -32,10 +35,10 @@ pub fn with_client(work: |opentg.tg.Handle| -> ()) needs { std.sys.Env, std.sys.
 }
 
 priv fn prepare(h: opentg.tg.Handle) needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { opentg.Failed } {
-    let me = h.invoke(0, opentg.tl.obj("users.getUsers", [opentg.tl.f("id", .List([opentg.tl.unit("inputUserSelf")]))]))?
+    let me = h.link.invoke(0, opentg.tl.obj("users.getUsers", [opentg.tl.f("id", .List([opentg.tl.unit("inputUserSelf")]))]))?
     for u in me.items() {
-        h.learn(u)
-        if opentg.tg.parse_peer(u) is .Some(p) { h.set_me(p.name) }
+        h.link.learn(u)
+        if opentg.tg.parse_peer(u) is .Some(p) { h.link.set_me(p.name) }
     }
     // Access hashes live in memory only: without this pass a chat id means nothing after a restart.
     provide { opentg.tg.Tg.Live(h) } {

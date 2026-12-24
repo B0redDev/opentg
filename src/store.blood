@@ -6,6 +6,8 @@ pub struct Secrets {
     api_hash: str = "",
     session: str = "",
     writes: str = "",
+    /// The bot that asks on the user's phone, as `opentg.phone` writes it.
+    bot: str = "",
 }
 
 pub struct Store {
@@ -71,7 +73,7 @@ pub fn Store.save(s: Store, secrets: Secrets) needs { std.sys.Env, std.sys.Fs, s
 /// otherwise bring the old session back, with the old, looser policy. The api_id and api_hash stay.
 pub fn Store.forget(s: Store) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { opentg.Failed } {
     let old = s.read()?
-    if old.session != "" || old.writes != "" {
+    if old.session != "" || old.writes != "" || old.bot != "" {
         s.save(Secrets { api_id: old.api_id, api_hash: old.api_hash.clone() })?
     }
 }
@@ -131,6 +133,7 @@ fn parse(json: str, what: str) -> Secrets fails { opentg.Failed } {
         out.session = t.to_owned()
     }
     out.writes = policy(opentg.util.str_of(v, "writes") ?? "")
+    out.bot = opentg.util.str_of(v, "bot") ?? ""
     out
 }
 
@@ -141,6 +144,7 @@ fn encode(s: Secrets) -> str {
     out.push("apiHash", .Str(s.api_hash.clone()))
     out.push("session", .Str(s.session.clone()))
     if s.writes != "" { out.push("writes", .Str(s.writes.clone())) }
+    if s.bot != "" { out.push("bot", .Str(s.bot.clone())) }
     out.finish().encode()
 }
 
@@ -188,6 +192,7 @@ fn read_item(bin: str, account: Option<str>, vault: str, item: str) -> Secrets n
         api_hash: field(v, "api_hash"),
         session: field(v, "session"),
         writes: policy(field(v, "writes")),
+        bot: field(v, "bot"),
     }
 }
 
@@ -218,6 +223,7 @@ fn save_item(bin: str, account: Option<str>, vault: str, item: str, secrets: Sec
         new_field("session", "CONCEALED", secrets.session),
     ]
     if secrets.writes != "" { ours.push(new_field("writes", "STRING", secrets.writes)) }
+    if secrets.bot != "" { ours.push(new_field("bot", "CONCEALED", secrets.bot)) }
     let .Some(existing) = get_item(bin, account, vault, item)? else {
         let notes = std.json.object()
         notes.push("id", .Str("notesPlain"))
@@ -239,8 +245,9 @@ fn save_item(bin: str, account: Option<str>, vault: str, item: str, secrets: Sec
     let fields: Vec<std.json.Value> = []
     if existing.get_view("fields") is .Some(old) && old is .List { items } {
         for i in 0..items.len() {
-            // The other stores keep exactly what is saved: a policy that is no longer set must not linger.
-            if secrets.writes == "" && (opentg.util.str_of(items.get(i), "label") ?? "") == "writes" { continue }
+            // The other stores keep exactly what is saved: a policy or a bot that is no longer set must not linger.
+            let label = opentg.util.str_of(items.get(i), "label") ?? ""
+            if (secrets.writes == "" && label == "writes") || (secrets.bot == "" && label == "bot") { continue }
             fields.push(items.get(i).clone())
         }
     }
