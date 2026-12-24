@@ -171,7 +171,7 @@ pub fn all() -> Vec<Tool> {
         ),
         read(
             "telegram_transcribe",
-            "Transcribe a voice, audio or video message on this Mac and return its text.",
+            "Transcribe a voice, audio or video message on this machine and return its text.",
             [required(chat_id()), message_id()],
         ),
         write(
