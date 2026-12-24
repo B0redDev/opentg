@@ -6,6 +6,8 @@ priv fn failed(message: str) -> opentg.Failed { opentg.requests.failed(message) 
 /// How far one read looks: chats scanned for a filter, messages a wait returns.
 const CHATS_SCANNED: u64 = 1000
 const WAIT_MESSAGES: u64 = 30
+const INBOX_MESSAGES: u64 = 20
+const FORUM_TOPICS: u64 = 100
 /// The most recent chats an any-chat wait watches.
 const WAIT_CHATS: u64 = 100
 const SECOND: u64 = 1_000_000_000
@@ -79,6 +81,7 @@ pub fn run(tool: str, args: std.json.Value, mcp: bool) -> str needs { opentg.tg.
     if t.write { return write(t, args, mcp)? }
     match tool {
         "telegram_chats" => chats(args)?
+        "telegram_inbox" => inbox(args)?
         "telegram_topics" => topics(args)?
         "telegram_messages" => messages(args)?
         "telegram_search" => search(args)?
@@ -206,13 +209,7 @@ priv fn messages(a: std.json.Value) -> str needs { opentg.tg.Tg, std.sys.Clock }
     page.reverse()
     if unread && page.all({ m => m.has("out") }) { return "Nothing unread in chat $chat ${opentg.chat.label(peer)}." }
 
-    let missing: Vec<i64> = []
-    for m in page {
-        let id = opentg.chat.answered(m)
-        if id != 0 && !missing.contains(id) && !page.any({ x => x.num("id") == id }) { missing.push(id) }
-    }
-    let quoted: Vec<opentg.tl.Value> = []
-    if !missing.is_empty() { for m in opentg.requests.by_id(chat, missing, false)? { if m is .Some(x) { quoted.push(x.clone()) } } }
+    let quoted = quotes(chat, page)?
 
     let lines: Vec<str> = []
     let marked = false
@@ -231,6 +228,76 @@ priv fn messages(a: std.json.Value) -> str needs { opentg.tg.Tg, std.sys.Clock }
     if dialog is .Some(d) { if peer.id > 0 && !peer.myself { head.push(" They have read up to #${d.raw.num("read_outbox_max_id")}.") } }
     if !page.is_empty() && page.len() == fetched { head.push(" Older ones: before_id=${page[0].num("id")}.") }
     "${opentg.text.UNTRUSTED}$head\n${std.text.join(lines, "\n")}"
+}
+
+/// The messages that a page answers and does not hold.
+priv fn quotes(chat: i64, page: Vec<opentg.tl.Value>) -> Vec<opentg.tl.Value> needs { opentg.tg.Tg } fails { opentg.Failed } {
+    let missing: Vec<i64> = []
+    for m in page {
+        let id = opentg.chat.answered(m)
+        if id != 0 && !missing.contains(id) && !page.any({ x => x.num("id") == id }) { missing.push(id) }
+    }
+    let out: Vec<opentg.tl.Value> = []
+    if !missing.is_empty() { for m in opentg.requests.by_id(chat, missing, false)? { if m is .Some(x) { out.push(x.clone()) } } }
+    out
+}
+
+priv fn inbox(a: std.json.Value) -> str needs { opentg.tg.Tg, std.sys.Clock } fails { opentg.Failed } {
+    let (muted, kind, most, now) = (on(a, "muted"), text(a, "kind"), limit(a, 20), opentg.chat.now())
+    let found: Vec<opentg.chat.Dialog> = []
+    opentg.requests.each_dialog(false, CHATS_SCANNED) { d =>
+        if d.needs_reading(muted, now) && (kind.is_empty() || d.peer.kind == kind) { found.push(d.clone()) }
+        true
+    }?
+    if found.is_empty() { return "Nothing unread." }
+
+    let parts: Vec<str> = []
+    let cut = false
+    for d in found {
+        if parts.len() >= most {
+            cut = true
+            break
+        }
+        let chat = d.peer.id
+        let head = "Chat $chat ${opentg.chat.label(d.peer)}"
+        if !d.peer.forum {
+            parts.push("$head: ${d.info()}.${unread_in(chat, 0, d.raw)?}")
+            continue
+        }
+        // The forum's own count stays behind when its topics are read: only theirs is true.
+        for t in opentg.requests.topics(chat, "", FORUM_TOPICS)? {
+            if t.raw.num("unread_count") == 0 || (!muted && t.raw.num("unread_mentions_count") == 0 && opentg.chat.silenced(t.raw, now)) { continue }
+            if parts.len() >= most {
+                cut = true
+                break
+            }
+            let name = opentg.text.quote(opentg.text.plain(t.raw.str("title")))
+            parts.push("$head, topic ${t.raw.num("id")} $name: ${t.raw.num("unread_count")} unread.${unread_in(chat, t.raw.num("id"), t.raw)?}")
+        }
+    }
+    if parts.is_empty() { return "Nothing unread." }
+    if cut { parts.push("There is more unread than this: pass a higher limit, or list the chats with chats and unread.") }
+    "${opentg.text.UNTRUSTED}${std.text.join(parts, "\n\n")}"
+}
+
+/// The newest unread messages of a chat or topic, oldest first, each on a line of its own; `state` holds its counts.
+priv fn unread_in(chat: i64, topic: i64, state: opentg.tl.Value) -> str needs { opentg.tg.Tg, std.sys.Clock } fails { opentg.Failed } {
+    let place = opentg.requests.Page { limit: INBOX_MESSAGES, after: state.num("read_inbox_max_id") }
+    let page = if topic != 0 {
+        opentg.requests.search(chat, opentg.requests.Search { topic }, place)?
+    } else {
+        opentg.requests.history(chat, place)?
+    }
+    page.reverse()
+    let quoted = quotes(chat, page)?
+    let out = ""
+    let theirs: i64 = 0
+    for m in page { if !m.has("out") { theirs += 1 } }
+    if page.len() >= INBOX_MESSAGES && state.num("unread_count") > theirs {
+        out.push(" ${state.num("unread_count") - theirs} older ones: messages with unread and before_id=${page[0].num("id")}.")
+    }
+    for m in page { out.push("\n${line_with(m, page, quoted, false)}") }
+    out
 }
 
 /// A message's row, with a piece of the one it answers when that is at hand.

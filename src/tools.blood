@@ -110,6 +110,15 @@ pub fn all() -> Vec<Tool> {
             move chats,
         ),
         read(
+            "telegram_inbox",
+            "Read what is unread in every chat at once, without marking anything read: chat by chat, most recent first, the newest 20 messages of each, forums by topic. Muted chats only when they mention the user, unless `muted`.",
+            [
+                flag("muted", "Muted chats too"),
+                Param { key: "kind", kind: .Str, choices: ["user", "bot", "group", "channel"] },
+                Param { key: "limit", kind: .Int, description: "Chats and topics to read, default 20, at most 50", min: .Some(1), max: .Some(50) },
+            ],
+        ),
+        read(
             "telegram_topics",
             "List the topics of a forum group (the chats list marks it `forum`): id, title, unread count, last message.",
             [required(chat_id()), str_("query", ""), limit(30, 100)],

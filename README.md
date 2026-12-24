@@ -42,6 +42,7 @@ for the `api_id` and `api_hash` you get there.
 | Reading | |
 | --- | --- |
 | `chats` | Your chats, filtered by name, unread, kind, or who is waiting for an answer |
+| `inbox` | Every unread message of every chat, in one go |
 | `topics` | The topics of a forum |
 | `messages` | A chat's messages: a date range, around a message, one topic |
 | `search` | Messages by text, in one chat or everywhere |

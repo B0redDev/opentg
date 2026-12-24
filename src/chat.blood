@@ -199,8 +199,11 @@ pub fn Dialog.mentions(d: Dialog) -> i64 { d.raw.num("unread_mentions_count") }
 // mtcute's own `isUnread` wants more than one unread message, so it misses a chat with exactly one.
 pub fn Dialog.is_unread(d: Dialog) -> bool { d.raw.has("unread_mark") || d.unread() > 0 }
 
-pub fn Dialog.muted(d: Dialog, now: i64) -> bool {
-    let .Some(s) = d.raw.at("notify_settings") else { return false }
+pub fn Dialog.muted(d: Dialog, now: i64) -> bool { silenced(d.raw, now) }
+
+/// Whether a dialog or a topic is muted.
+pub fn silenced(raw: opentg.tl.Value, now: i64) -> bool {
+    let .Some(s) = raw.at("notify_settings") else { return false }
     if s.at("mute_until") is .Some(_) { return s.num("mute_until") > now }
     s.has("silent")
 }
@@ -212,14 +215,19 @@ pub fn Dialog.needs_reading(d: Dialog, muted: bool, now: i64) -> bool {
 
 pub fn now() -> i64 needs { std.sys.Clock } { std.time.wall_ns() / 1_000_000_000 }
 
-pub fn Dialog.row(d: Dialog) -> str needs { opentg.tg.Tg, std.sys.Clock } {
+/// Its kind and state, as a row shows them.
+pub fn Dialog.info(d: Dialog) -> str needs { std.sys.Clock } {
     let info: Vec<str> = [d.peer.kind.clone()]
     if d.peer.forum { info.push("forum") }
     if d.is_unread() { info.push("${d.unread()} unread") }
     if d.mentions() > 0 { info.push("mentioned") }
     if d.muted(now()) { info.push("muted") }
     if d.raw.num("folder_id") == 1 { info.push("archived") }
-    "${d.peer.id}\t${label(d.peer)}\t${std.text.join(info, ", ")}\t${preview(view_of(d.last))}"
+    std.text.join(info, ", ")
+}
+
+pub fn Dialog.row(d: Dialog) -> str needs { opentg.tg.Tg, std.sys.Clock } {
+    "${d.peer.id}\t${label(d.peer)}\t${d.info()}\t${preview(view_of(d.last))}"
 }
 
 priv fn view_of(x: Option<opentg.tl.Value>) -> Option<view opentg.tl.Value> {

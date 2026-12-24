@@ -185,6 +185,35 @@ test "unread and waiting keep only the chats that need an answer, one unread mes
     }
 }
 
+test "the inbox reads what is unread in every chat, forums by topic, and says what it leaves out" {
+    provide { opentg.fake.Fake("agent", "slip", true), std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Process.Test } {
+        let forum: i64 = -1000000000009
+        opentg.fake.Spy.reply("messages.getDialogs", opentg.fake.dialogs([
+            opentg.fake.Row { chat: 42, unread: 23, read_in: 7 },
+            opentg.fake.Row { chat: forum, unread: 1 },
+            opentg.fake.Row { chat: -1000000000001, unread: 2, muted: true },
+            opentg.fake.Row { chat: 43 },
+            opentg.fake.Row { chat: 777000, unread: 1 },
+        ]))
+        let many: Vec<opentg.tl.Value> = [opentg.fake.mine(50, "arrivo")]
+        for i in 0..19 { many.push(opentg.fake.said(49 - i.to_i64(), "ciao")) }
+        opentg.fake.Spy.reply("messages.getHistory", opentg.fake.page(many))
+        opentg.fake.Spy.reply("messages.getForumTopics", one_topic(forum))
+        opentg.fake.Spy.reply("messages.search", opentg.fake.page([opentg.fake.message(forum, 53, "ok", [])]))
+        let got = body_of(go("inbox", "{}")?)
+        assert got.starts_with("Chat 42 Mario Rossi (@mariorossi): user, 23 unread. 4 older ones: messages with unread and before_id=31.\n#31 2026-12-11 10:30 Mario Rossi: ciao\n")
+        assert got.ends_with("#50 2026-12-11 10:30 me: arrivo\n\nChat -1000000000009 Test forum, topic 50 \"De ploy\": 1 unread.\n#53 2026-12-11 10:30 Mario Rossi: ok")
+        assert opentg.fake.Spy.sent("messages.getHistory")[0].num("min_id") == 7
+        assert opentg.fake.Spy.sent("messages.search")[0].num("min_id") == 52
+        assert opentg.fake.Spy.writes().is_empty()
+
+        let first = go("inbox", "{\"limit\":1}")?
+        assert !first.contains("Test forum") && first.ends_with("There is more unread than this: pass a higher limit, or list the chats with chats and unread.")
+        assert go("inbox", "{\"kind\":\"channel\"}")? == "Nothing unread."
+        assert go("inbox", "{\"kind\":\"channel\",\"muted\":true}")?.contains("Chat -1000000000001 Canale: channel, 2 unread, muted.")
+    }
+}
+
 test "names cannot forge rows" {
     provide { opentg.fake.Fake("agent", "slip", true), std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Process.Test } {
         let forged = opentg.fake.user(50, "Mario\tRossi\n99\tLuigi\u{202e}", "x")
@@ -196,6 +225,19 @@ test "names cannot forge rows" {
     }
 }
 
+/// The topics of a forum: "De ploy", read up to #52, with one unread.
+priv fn one_topic(forum: i64) -> opentg.tl.Value {
+    let topic = opentg.tl.obj("forumTopic", [
+        opentg.tl.int("id", 50), opentg.tl.int("date", 1), opentg.tl.f("peer", opentg.fake.peer_of(forum)), opentg.tl.text("title", "De\tploy"), opentg.tl.int("icon_color", 1), opentg.tl.int("top_message", 53),
+        opentg.tl.int("read_inbox_max_id", 52), opentg.tl.int("read_outbox_max_id", 0), opentg.tl.int("unread_count", 1), opentg.tl.int("unread_mentions_count", 0),
+        opentg.tl.int("unread_reactions_count", 0), opentg.tl.int("unread_poll_votes_count", 0), opentg.tl.f("from_id", opentg.fake.peer_of(42)), opentg.tl.f("notify_settings", opentg.tl.unit("peerNotifySettings")),
+    ])
+    opentg.tl.obj("messages.forumTopics", [
+        opentg.tl.int("count", 1), opentg.tl.f("topics", .List([topic])), opentg.tl.f("messages", .List([opentg.fake.message(forum, 53, "ok", [])])),
+        opentg.tl.f("chats", .List([])), opentg.tl.f("users", .List([])), opentg.tl.int("pts", 1),
+    ])
+}
+
 test "a forum topic is read on its own, with its read mark; naming the topic is not a reply" {
     provide { opentg.fake.Fake("agent", "slip", true), std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Process.Test } {
         let forum: i64 = -1000000000009
@@ -205,15 +247,7 @@ test "a forum topic is read on its own, with its read mark; naming the topic is 
             opentg.fake.message(forum, 53, "ok", [opentg.tl.f("reply_to", nested)]), opentg.fake.message(forum, 52, "domanda", [opentg.tl.f("reply_to", direct)]),
         ]))
         opentg.fake.Spy.reply("messages.getPeerDialogs", opentg.fake.peer_dialog(opentg.fake.Row { chat: forum }))
-        let topic = opentg.tl.obj("forumTopic", [
-            opentg.tl.int("id", 50), opentg.tl.int("date", 1), opentg.tl.f("peer", opentg.fake.peer_of(forum)), opentg.tl.text("title", "De\tploy"), opentg.tl.int("icon_color", 1), opentg.tl.int("top_message", 53),
-            opentg.tl.int("read_inbox_max_id", 52), opentg.tl.int("read_outbox_max_id", 0), opentg.tl.int("unread_count", 1), opentg.tl.int("unread_mentions_count", 0),
-            opentg.tl.int("unread_reactions_count", 0), opentg.tl.int("unread_poll_votes_count", 0), opentg.tl.f("from_id", opentg.fake.peer_of(42)), opentg.tl.f("notify_settings", opentg.tl.unit("peerNotifySettings")),
-        ])
-        let topics = opentg.tl.obj("messages.forumTopics", [
-            opentg.tl.int("count", 1), opentg.tl.f("topics", .List([topic])), opentg.tl.f("messages", .List([opentg.fake.message(forum, 53, "ok", [])])),
-            opentg.tl.f("chats", .List([])), opentg.tl.f("users", .List([])), opentg.tl.int("pts", 1),
-        ])
+        let topics = one_topic(forum)
         opentg.fake.Spy.reply("messages.getForumTopicsByID", topics)
         opentg.fake.Spy.reply("messages.getForumTopics", topics)
         assert body_of(go("messages", "{\"chat_id\":$forum,\"topic_id\":50}")?) == """

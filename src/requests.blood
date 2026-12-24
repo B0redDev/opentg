@@ -45,7 +45,7 @@ pub fn search(chat: i64, q: Search, p: Page) -> Vec<opentg.tl.Value> needs { ope
     let all: Vec<opentg.tl.Field> = [
         opentg.tl.f("peer", input(chat)?), opentg.tl.text("q", q.query), opentg.tl.f("filter", opentg.tl.unit("inputMessagesFilterEmpty")),
         opentg.tl.int("min_date", q.since), opentg.tl.int("max_date", q.until), opentg.tl.int("offset_id", p.before), opentg.tl.int("add_offset", p.shift),
-        opentg.tl.int("limit", p.limit.to_i64()), opentg.tl.int("max_id", 0), opentg.tl.int("min_id", 0), opentg.tl.int("hash", 0),
+        opentg.tl.int("limit", p.limit.to_i64()), opentg.tl.int("max_id", 0), opentg.tl.int("min_id", p.after), opentg.tl.int("hash", 0),
     ]
     if q.from != 0 { all.push(opentg.tl.f("from_id", input(q.from)?)) }
     if q.topic != 0 { all.push(opentg.tl.int("top_msg_id", q.topic)) }

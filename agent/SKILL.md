@@ -30,7 +30,8 @@ commands and `opentg <command> --help` for a command's flags.
 ## Reading
 
 ```sh
-opentg chats --unread                 # what is unread; muted chats only when they mention the user
+opentg inbox                          # every unread message of every chat: "what did I miss?"; --kind user, --muted
+opentg chats --unread                 # which chats have something unread; muted ones only when they mention the user
 opentg chats --waiting                # private chats where the other person wrote last
 opentg messages --chat-id 42 --since 2026-12-11  # oldest first; --before-id pages back, --around-id shows context
 opentg messages --chat-id 42 --unread          # only what the user has not read yet: "Mario just wrote"
