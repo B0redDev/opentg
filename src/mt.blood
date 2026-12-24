@@ -1,0 +1,549 @@
+namespace opentg.mt
+
+/// Why a request got no result.
+pub enum Trouble {
+    /// Telegram answered with an error.
+    Rpc { code: i64, text: str }
+    /// The connection broke or went silent: the request may or may not have arrived.
+    Lost { why: str }
+    /// Something no retry mends: bytes out of the schema, or a peer that is not Telegram.
+    Broken { why: str }
+}
+
+pub struct Server { dc: i64, ip: str, port: u16, testing: bool }
+
+/// One encrypted connection to one of Telegram's data centers.
+pub struct Conn {
+    server: Server
+    /// The socket; -1 when closed. Owned here: only `close` closes it.
+    fd: i32
+    key: Vec<u8>
+    key_id: Vec<u8>
+    salt: i64
+    session: i64
+    seq: i64
+    last_id: i64
+    /// Telegram's clock less this machine's, in seconds.
+    skew: i64
+    rx: std.bytes.Bytes
+    greeted: bool
+    acks: Vec<i64>
+    /// The ids of the latest messages received, against replays.
+    seen: Vec<i64>
+    used: u64
+    /// This machine's time, in seconds, when the packet at hand arrived.
+    wall: i64
+    /// Updates that came along with the answers.
+    updates: Vec<opentg.tl.Value>
+}
+
+const SECOND: u64 = 1_000_000_000
+/// How long Telegram may stay silent while it owes an answer.
+const SILENCE: u64 = 30 * SECOND
+/// An idle connection older than this may be dead without this side knowing.
+const STALE: u64 = 60 * SECOND
+/// More than any answer: files come in parts of half a megabyte.
+const LARGEST: u64 = 16 * 1024 * 1024
+const UNPACKED: u64 = 64 * 1024 * 1024
+const REMEMBERED: u64 = 512
+
+const CONTAINER: u32 = 0x73f1f8dc
+const PACKED: u32 = 0x3072cfa1
+const RESULT: u32 = 0xf35c6d01
+
+pub fn Conn.new(move server: Server, move key: Vec<u8>) -> Conn {
+    let id = opentg.crypto.sha1(key)
+    Conn {
+        server, fd: -1, key_id: opentg.crypto.cat([id.view_of()[12..20]]), key, salt: 0, session: 0, seq: 0, last_id: 0, skew: 0,
+        rx: std.bytes.Bytes.new(), greeted: false, acks: [], seen: [], used: 0, wall: 0, updates: [],
+    }
+}
+
+// ---- socket
+
+pub fn Conn.open(mut c: Conn) needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails { Trouble } {
+    c.close()
+    let ip = try { std.sys.Ipv4Addr.parse(c.server.ip)? } catch { std.Malformed { .. } => fail .Broken("not an IPv4 address: ${c.server.ip}") }
+    let address = std.sys.SocketAddr.V4 { ip, port: c.server.port }
+    let fd = try { std.sys.Net.connect(address, .Some(std.os.Timespec { sec: 10, nsec: 0 }))? } catch {
+        std.sys.IoError { .. } => fail .Lost("Could not reach Telegram at ${c.server.ip}.")
+    }
+    c.fd = std.os.into_raw(move fd)
+    c.session = number()?
+    c.seq = 0
+    c.greeted = false
+    c.rx.clear()
+    c.acks.clear()
+    c.seen.clear()
+    c.used = std.sys.Clock.now()
+    // The "intermediate" transport: each packet after its length.
+    c.write([0xeeu8, 0xeeu8, 0xeeu8, 0xeeu8])?
+}
+
+pub fn Conn.close(mut c: Conn) needs { std.sys.Net } {
+    if c.fd >= 0 { std.sys.Net.close_quiet(std.os.from_raw(c.fd)) }
+    c.fd = -1
+}
+
+priv fn Conn.write(mut c: Conn, d: [u8]) needs { std.sys.Net } fails { Trouble } {
+    if c.fd < 0 { fail .Lost("The connection to Telegram is closed.") }
+    let fd = std.os.from_raw(c.fd)
+    let sent = try std.sys.Net.send(fd, d)
+    let _ = std.os.into_raw(move fd)
+    if sent.is_err() {
+        c.close()
+        fail .Lost("The connection to Telegram broke.")
+    }
+}
+
+priv fn Conn.packet(mut c: Conn, d: [u8]) needs { std.sys.Net } fails { Trouble } {
+    let out: Vec<u8> = Vec.with_capacity(d.len + 4)
+    out.push_u32_le(d.len.to_u32())
+    out.push_bytes(d)
+    c.write(out)?
+}
+
+/// Whether `fd` has something to read within `ns`.
+pub fn ready(fd: i32, ns: u64) -> bool needs { std.sys.Poll } {
+    try {
+        let p = std.sys.Poll.open()?
+        defer { let _ = try std.sys.Poll.close(mut p) }
+        std.sys.Poll.register(mut p, fd, std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
+        let events: Vec<std.sys.PollEvent> = []
+        std.sys.Poll.wait(mut p, mut events, .Some(ns))? > 0
+    } catch { std.sys.IoError { .. } => true }
+}
+
+/// The next whole packet, or nothing when none is complete within `ns`.
+priv fn Conn.read(mut c: Conn, ns: u64) -> Option<Vec<u8>> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Trouble } {
+    let until = std.sys.Clock.now() + ns
+    loop {
+        if c.fd < 0 { fail .Lost("The connection to Telegram is closed.") }
+        if c.rx.len() >= 4 {
+            let at = opentg.tl.Cursor { pos: 0 }
+            let size = ((try opentg.tl.u32_at(c.rx, mut at)).ok() ?? 0).to_u64()
+            if size > LARGEST {
+                c.close()
+                fail .Lost("Telegram sent a packet of $size bytes.")
+            }
+            if c.rx.len() >= size + 4 {
+                let out = opentg.crypto.cat([c.rx.view_range(4, size + 4)])
+                c.rx.consume(size + 4)
+                return .Some(out)
+            }
+        }
+        let now = std.sys.Clock.now()
+        let left = if until > now { until - now } else { 0 }
+        if !ready(c.fd, left) {
+            if left == 0 { return .None }
+            continue
+        }
+        let fd = std.os.from_raw(c.fd)
+        let got = try std.sys.Net.recv(fd, mut c.rx)
+        let _ = std.os.into_raw(move fd)
+        if got.ok().unwrap_or(0) == 0 {
+            c.close()
+            fail .Lost("Telegram closed the connection.")
+        }
+    }
+}
+
+// ---- numbers
+
+priv fn random(n: u64) -> Vec<u8> needs { std.sys.Random } fails { Trouble } {
+    try { std.sys.Random.bytes(n)? } catch { std.os.Errno { .. } => fail .Broken("The system gives no random numbers.") }
+}
+
+pub fn number() -> i64 needs { std.sys.Random } fails { Trouble } {
+    let d = random(8)?
+    let at = opentg.tl.Cursor { pos: 0 }
+    (try opentg.tl.i64_at(d, mut at)).ok() ?? 0
+}
+
+/// A message id: Telegram's time in 1/2^32 of a second, always growing, a multiple of four.
+priv fn Conn.next_id(mut c: Conn) -> i64 needs { std.sys.Clock } {
+    let ns = std.time.wall_ns()
+    let id = ((ns / 1_000_000_000 + c.skew) << 32) | (((ns % 1_000_000_000) << 2) & -4)
+    if id <= c.last_id { id = c.last_id + 4 }
+    c.last_id = id
+    id
+}
+
+// ---- encrypted messages
+
+/// The key and IV of a message; `x` is 0 for what this side sends and 8 for what it gets.
+priv fn message_key(key: [u8], id: [u8], x: u64) -> (Vec<u8>, Vec<u8>) {
+    let a = opentg.crypto.sha256(opentg.crypto.cat([id, key[x..x + 36]]))
+    let b = opentg.crypto.sha256(opentg.crypto.cat([key[40 + x..76 + x], id]))
+    let (av, bv) = (a.view_of(), b.view_of())
+    (opentg.crypto.cat([av[0..8], bv[8..24], av[24..32]]), opentg.crypto.cat([bv[0..8], av[8..24], bv[24..32]]))
+}
+
+pub fn seal(key: [u8], key_id: [u8], move plain: Vec<u8>, padding: [u8]) -> Vec<u8> {
+    plain.push_bytes(padding)
+    let whole = opentg.crypto.sha256(opentg.crypto.cat([key[88..120], plain]))
+    let id = whole.view_of()[8..24]
+    let (k, iv) = message_key(key, id, 0)
+    opentg.crypto.ige_encrypt(k, iv, mut plain)
+    opentg.crypto.cat([key_id, id, plain])
+}
+
+/// The plain text of a packet from the side `x`; nothing when it was not made with this key.
+pub fn unseal(key: [u8], key_id: [u8], packet: [u8], x: u64) -> Option<Vec<u8>> {
+    if packet.len < 56 || (packet.len - 24) % 16 != 0 || packet[0..8] != key_id { return .None }
+    let id = packet[8..24]
+    let (k, iv) = message_key(key, id, x)
+    let plain = opentg.crypto.cat([packet[24..]])
+    opentg.crypto.ige_decrypt(k, iv, mut plain)
+    let whole = opentg.crypto.sha256(opentg.crypto.cat([key[88 + x..120 + x], plain]))
+    if !std.crypto.ct_eq(whole.view_of()[8..24], id) { return .None }
+    .Some(plain)
+}
+
+/// Sends one message; `content` says whether Telegram must acknowledge it.
+priv fn Conn.post(mut c: Conn, body: [u8], content: bool) -> i64 needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails { Trouble } {
+    let id = c.next_id()
+    let seq = c.seq * 2 + (if content { 1 } else { 0 })
+    if content { c.seq += 1 }
+    let plain: Vec<u8> = Vec.with_capacity(body.len + 64)
+    plain.push_u64_le(c.salt.cast_unsigned())
+    plain.push_u64_le(c.session.cast_unsigned())
+    plain.push_u64_le(id.cast_unsigned())
+    plain.push_u32_le(seq.to_u32())
+    plain.push_u32_le(body.len.to_u32())
+    plain.push_bytes(body)
+    let padding = random(12 + (32 - (plain.len() + 12) % 16) % 16)?
+    c.packet(seal(c.key, c.key_id, move plain, padding))?
+    id
+}
+
+priv fn Conn.acknowledge(mut c: Conn, s: opentg.tl.Schema) needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails { Trouble } {
+    if c.acks.is_empty() { return }
+    let ids: Vec<opentg.tl.Value> = []
+    for id in c.acks { ids.push(.Int(id)) }
+    c.acks.clear()
+    let body = coded(s, opentg.tl.obj("mt_msgs_ack", [opentg.tl.f("msg_ids", .List(ids))]))?
+    let _ = c.post(body, false)?
+}
+
+priv fn coded(s: opentg.tl.Schema, v: opentg.tl.Value) -> Vec<u8> fails { Trouble } {
+    try { opentg.tl.encode(s, v)? } catch { opentg.tl.Bad { message } => fail .Broken(message) }
+}
+
+/// What the messages of a packet mean for the request being waited for.
+priv enum News {
+    Nothing
+    Answer { value: opentg.tl.Value }
+    Refused { code: i64, text: str }
+    /// Telegram did not take the request: it goes again.
+    Again
+}
+
+/// Reads a packet: checks it, follows the service messages in it, and looks for the answer to `want`.
+priv fn Conn.take(mut c: Conn, s: opentg.tl.Schema, packet: [u8], want: i64) -> News needs { std.sys.Net } fails { Trouble } {
+    if packet.len == 4 {
+        let at = opentg.tl.Cursor { pos: 0 }
+        let code = ((try opentg.tl.u32_at(packet, mut at)).ok() ?? 0).cast_signed()
+        c.close()
+        if code == -404 { fail .Rpc { code: 401, text: "AUTH_KEY_UNREGISTERED" } }
+        fail .Lost("Telegram refused the connection ($code).")
+    }
+    let .Some(plain) = unseal(c.key, c.key_id, packet, 8) else {
+        c.close()
+        fail .Lost("A packet that is not from Telegram arrived.")
+    }
+    try {
+        let at = opentg.tl.Cursor { pos: 8 }
+        let session = opentg.tl.i64_at(plain, mut at)?
+        let id = opentg.tl.i64_at(plain, mut at)?
+        let seq = opentg.tl.u32_at(plain, mut at)?
+        let size = opentg.tl.u32_at(plain, mut at)?.to_u64()
+        // MTProto's own checks: this session, an id a server gives, once, and 12 to 1024 bytes of padding.
+        let rest = plain.len() - 32
+        if session != c.session || size > rest || rest - size < 12 || rest - size > 1024 || id % 2 == 0 || c.seen.contains(id) {
+            return .Nothing
+        }
+        c.message(s, id, seq, plain.view_of()[32..32 + size], want, 0)?
+    } catch { opentg.tl.Bad { message } => fail .Broken("Telegram sent something opentg does not understand: $message") }
+}
+
+priv fn Conn.message(mut c: Conn, s: opentg.tl.Schema, id: i64, seq: u32, body: [u8], want: i64, depth: u64) -> News fails { opentg.tl.Bad } {
+    if depth > 3 { fail opentg.tl.Bad { message: "containers in containers" } }
+    if c.seen.contains(id) { return .Nothing }
+    if c.seen.len() >= REMEMBERED { c.seen.drop_front(REMEMBERED / 2) }
+    c.seen.push(id)
+    if seq % 2 == 1 { c.acks.push(id) }
+
+    let at = opentg.tl.Cursor { pos: 0 }
+    let kind = opentg.tl.u32_at(body, mut at)?
+    if kind == CONTAINER {
+        let news = News.Nothing
+        let count = opentg.tl.u32_at(body, mut at)?
+        for _ in 0..count {
+            let inner = opentg.tl.i64_at(body, mut at)?
+            let inner_seq = opentg.tl.u32_at(body, mut at)?
+            let size = opentg.tl.u32_at(body, mut at)?.to_u64()
+            let got = c.message(s, inner, inner_seq, opentg.tl.take(body, mut at, size)?, want, depth + 1)?
+            if !(got is .Nothing) { news = got }
+        }
+        return news
+    }
+    if kind == PACKED {
+        let open = unpack(opentg.tl.bytes_at(body, mut at)?)?
+        c.seen.truncate(c.seen.len() - 1)
+        return c.message(s, id, 0, open, want, depth + 1)?
+    }
+    if kind == RESULT {
+        if opentg.tl.i64_at(body, mut at)? != want { return .Nothing }
+        let rest = body[at.pos..]
+        let first = opentg.tl.Cursor { pos: 0 }
+        let open: Vec<u8> = []
+        if opentg.tl.u32_at(rest, mut first)? == PACKED {
+            open = unpack(opentg.tl.bytes_at(rest, mut first)?)?
+        } else {
+            open.push_bytes(rest)
+        }
+        let from = opentg.tl.Cursor { pos: 0 }
+        let value = opentg.tl.decode(s, open, mut from)?
+        if value.is("mt_rpc_error") { return .Refused { code: value.num("error_code"), text: value.str("error_message") } }
+        return .Answer(value)
+    }
+
+    let from = opentg.tl.Cursor { pos: 0 }
+    // An update with something new in it must not end the connection: the request does not depend on it.
+    let got = (try opentg.tl.decode(s, body, mut from)).ok()
+    let .Some(v) = got else { return .Nothing }
+    if v.is("mt_new_session_created") {
+        c.salt = v.num("server_salt")
+    } else if v.is("mt_bad_server_salt") {
+        c.salt = v.num("new_server_salt")
+        if v.num("bad_msg_id") == want { return .Again }
+    } else if v.is("mt_bad_msg_notification") {
+        let code = v.num("error_code")
+        if code == 16 || code == 17 {
+            // The id of a message holds the server's time.
+            c.skew = (id >> 32) - c.wall
+            c.last_id = 0
+        }
+        if v.num("bad_msg_id") == want { return .Again }
+    } else if v.name().starts_with("update") {
+        if c.updates.len() < 1000 { c.updates.push(v) }
+    }
+    .Nothing
+}
+
+priv fn unpack(d: [u8]) -> Vec<u8> fails { opentg.tl.Bad } {
+    let out = try std.compress.gzip.decompress(d, UNPACKED)
+    let .Ok(v) = out else { fail opentg.tl.Bad { message: "bad gzip" } }
+    v
+}
+
+pub struct App { id: i64, version: str }
+
+/// Sends a request and waits for its answer. `subscribe` lets Telegram push updates from then on.
+pub fn Conn.call(mut c: Conn, s: opentg.tl.Schema, app: App, query: opentg.tl.Value, subscribe: bool) -> opentg.tl.Value needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Trouble } {
+    if c.fd < 0 || std.sys.Clock.now() - c.used > STALE { c.open()? }
+    let request = coded(s, if subscribe { query.clone() } else { opentg.tl.obj("invokeWithoutUpdates", [opentg.tl.f("query", query.clone())]) })?
+    for _ in 0..5 {
+        let body: Vec<u8> = []
+        if !c.greeted {
+            // initConnection and invokeWithLayer end with the request, so it follows them as it is.
+            body = coded(s, hello(app))?
+            body.truncate(body.len() - 4)
+        }
+        body.push_bytes(request)
+        c.acknowledge(s)?
+        let id = c.post(body, true)?
+        let deadline = std.sys.Clock.now() + SILENCE
+        let news = News.Nothing
+        while news is .Nothing {
+            let now = std.sys.Clock.now()
+            let .Some(packet) = c.read(if deadline > now { deadline - now } else { 0 })? else {
+                c.close()
+                fail .Lost("Telegram did not answer.")
+            }
+            c.used = std.sys.Clock.now()
+            c.wall = std.time.wall_ns() / 1_000_000_000
+            news = c.take(s, packet, id)?
+        }
+        match move news {
+            .Answer(value) => {
+                c.greeted = true
+                return value
+            }
+            .Refused { code, text } => {
+                c.greeted = true
+                fail .Rpc { code, text }
+            }
+            _ => {}
+        }
+    }
+    c.close()
+    fail .Lost("Telegram keeps refusing the request.")
+}
+
+priv fn hello(app: App) -> opentg.tl.Value {
+    opentg.tl.obj("invokeWithLayer", [
+        opentg.tl.int("layer", opentg.tl.LAYER),
+        opentg.tl.f("query", opentg.tl.obj("initConnection", [
+            opentg.tl.int("api_id", app.id),
+            opentg.tl.text("device_model", "opentg"),
+            opentg.tl.text("system_version", "1.0"),
+            opentg.tl.text("app_version", app.version),
+            opentg.tl.text("system_lang_code", "en"),
+            opentg.tl.text("lang_pack", ""),
+            opentg.tl.text("lang_code", "en"),
+            // Four bytes that `call` replaces with the request.
+            opentg.tl.f("query", opentg.tl.unit("inputPeerEmpty")),
+        ])),
+    ])
+}
+
+/// Reads what already arrived, without waiting: the updates land in `updates`.
+pub fn Conn.drain(mut c: Conn, s: opentg.tl.Schema) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Trouble } {
+    while c.fd >= 0 {
+        let .Some(packet) = c.read(0)? else { break }
+        let _ = c.take(s, packet, 0)?
+    }
+    c.acknowledge(s)?
+}
+
+// ---- the first key
+
+const PRIME: str = "C71CAEB9C6B1C9048E6C522F70F13F73980D40238E3E21C14934D037563D930F48198A0AA7C14058229493D22530F4DBFA336F6E0AC925139543AED44CCE7C3720FD51F69458705AC68CD4FE6B6B13ABDC9746512969328454F18FAF8C595F642477FE96BB2A941D5BCD1D4AC8CC49880708FA9B378E3C4F3A9060BEE67CF9A4A4A695811051907E162753B56B0F6B410DBA74D8A84B2A14B3144E0EF1284754FD17ED950D5965B4B9DD46582DB1178D169C6BC465B0D6FF9CA3928FEF5B9AE4E418FC15E83EBEA0F87FA9FF5EED70050DED2849F47BF959D956850CE929851F0D8115F635B105EE2E4E15D04B2454BF6F4FADF034B10403119CD8E3B92FCC5B"
+
+pub fn unhex(s: str) -> Vec<u8> { (try std.enc.hex_decode_vec(s)).ok().unwrap_or([]) }
+
+/// Whether this is the group Telegram uses. Another prime would need a primality test: Telegram has had this one
+/// since the start, so any other is refused.
+pub fn known_group(p: [u8], g: i64) -> bool {
+    p == unhex(PRIME) && (g == 3 || g == 4 || g == 7)
+}
+
+/// 1 < x < p - 1, and far from both ends as MTProto asks: at least 2^1984 away.
+pub fn sound(x: [u64; 32], p: [u64; 32]) -> bool {
+    let edge: [u64; 32] = [0; 32]
+    edge[31] = 1
+    opentg.big.less(edge, x) && opentg.big.less(x, opentg.big.sub(p, edge))
+}
+
+priv fn Conn.ask_plain(mut c: Conn, s: opentg.tl.Schema, v: opentg.tl.Value) -> opentg.tl.Value needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Trouble } {
+    let body = coded(s, v)?
+    let out: Vec<u8> = []
+    out.push_u64_le(0)
+    out.push_u64_le(c.next_id().cast_unsigned())
+    out.push_u32_le(body.len().to_u32())
+    out.push_bytes(body)
+    c.packet(out)?
+    let .Some(packet) = c.read(SILENCE)? else { fail .Lost("Telegram did not answer.") }
+    if packet.len() < 24 { fail .Lost("Telegram refused the connection.") }
+    let at = opentg.tl.Cursor { pos: 20 }
+    try { opentg.tl.decode(s, packet, mut at)? } catch { opentg.tl.Bad { message } => fail .Broken(message) }
+}
+
+/// Pads and encrypts for Telegram's RSA key, as MTProto's RSA_PAD.
+priv fn rsa(modulus: [u8], data: [u8]) -> Vec<u8> needs { std.sys.Random } fails { Trouble } {
+    let n = opentg.big.from_bytes(modulus)
+    let m = opentg.big.Mod.new(n)
+    let filler = random(192 - data.len)?
+    let padded = opentg.crypto.cat([data, filler])
+    let backwards = padded.clone()
+    backwards.reverse()
+    let zero: [u8; 32] = [0; 32]
+    loop {
+        let key = random(32)?
+        let body = opentg.crypto.cat([backwards, opentg.crypto.sha256(opentg.crypto.cat([key, padded]))])
+        opentg.crypto.ige_encrypt(key, zero, mut body)
+        let x = opentg.big.from_bytes(opentg.crypto.cat([opentg.crypto.xor(key, opentg.crypto.sha256(body)), body]))
+        if opentg.big.less(x, n) { return opentg.big.to_bytes(m.pow(x, [1u8, 0u8, 1u8])) }
+    }
+}
+
+/// Agrees on a new key with the data center (Diffie-Hellman, signed by Telegram's RSA key); leaves `c` connected with it.
+pub fn Conn.agree(mut c: Conn, s: opentg.tl.Schema) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Trouble } {
+    c.open()?
+    let nonce = random(16)?
+    let pq = c.ask_plain(s, opentg.tl.obj("mt_req_pq_multi", [opentg.tl.raw("nonce", nonce)]))?
+    if !pq.is("mt_resPQ") || pq.bin("nonce") != nonce { fail .Broken("Telegram's first answer is wrong.") }
+    let theirs = pq.bin("server_nonce")
+    let print: i64 = 0
+    let modulus: Vec<u8> = []
+    for row in opentg.tl.KEYS.split("\n") {
+        let words = row.split(" ")
+        let at = opentg.tl.Cursor { pos: 0 }
+        let bytes = unhex(words[0])
+        bytes.reverse()
+        let id = (try opentg.tl.i64_at(bytes, mut at)).ok() ?? 0
+        for x in pq.list("server_public_key_fingerprints") {
+            if x is .Int(n) { if n == id && modulus.is_empty() { print = id; modulus = unhex(words[1]) } }
+        }
+    }
+    if modulus.is_empty() { fail .Broken("Telegram shows none of the public keys opentg knows.") }
+
+    let product: u64 = 0
+    for b in pq.bin("pq") { product = (product << 8) | b.to_u64() }
+    if product < 6 { fail .Broken("Telegram's first answer is wrong.") }
+    let (p, q) = opentg.crypto.factor(product)
+    let (p4, q4): (Vec<u8>, Vec<u8>) = ([], [])
+    p4.push_u32_be(p.to_u32())
+    q4.push_u32_be(q.to_u32())
+    let fresh = random(32)?
+    let inner = coded(s, opentg.tl.obj("mt_p_q_inner_data_dc", [
+        opentg.tl.raw("pq", pq.bin("pq")), opentg.tl.raw("p", p4), opentg.tl.raw("q", q4),
+        opentg.tl.raw("nonce", nonce), opentg.tl.raw("server_nonce", theirs), opentg.tl.raw("new_nonce", fresh),
+        opentg.tl.int("dc", c.server.dc + (if c.server.testing { 10000 } else { 0 })),
+    ]))?
+    let params = c.ask_plain(s, opentg.tl.obj("mt_req_DH_params", [
+        opentg.tl.raw("nonce", nonce), opentg.tl.raw("server_nonce", theirs), opentg.tl.raw("p", p4), opentg.tl.raw("q", q4),
+        opentg.tl.int("public_key_fingerprint", print), opentg.tl.raw("encrypted_data", rsa(modulus, inner)?),
+    ]))?
+    let sealed = params.bin("encrypted_answer")
+    if !params.is("mt_server_DH_params_ok") || params.bin("nonce") != nonce || params.bin("server_nonce") != theirs || sealed.len() % 16 != 0 || sealed.len() < 32 {
+        fail .Broken("Telegram's key exchange went wrong.")
+    }
+
+    let h1 = opentg.crypto.sha1(opentg.crypto.cat([fresh, theirs]))
+    let h2 = opentg.crypto.sha1(opentg.crypto.cat([theirs, fresh]))
+    let h3 = opentg.crypto.sha1(opentg.crypto.cat([fresh, fresh]))
+    let key = opentg.crypto.cat([h1, h2.view_of()[0..12]])
+    let iv = opentg.crypto.cat([h2.view_of()[12..20], h3, fresh.view_of()[0..4]])
+    opentg.crypto.ige_decrypt(key, iv, mut sealed)
+    let at = opentg.tl.Cursor { pos: 20 }
+    let dh = try { opentg.tl.decode(s, sealed, mut at)? } catch { opentg.tl.Bad { message } => fail .Broken(message) }
+    if opentg.crypto.sha1(sealed.view_of()[20..at.pos]) != sealed.view_of()[0..20] || !dh.is("mt_server_DH_inner_data") || dh.bin("nonce") != nonce || dh.bin("server_nonce") != theirs {
+        fail .Broken("Telegram's key exchange does not check out.")
+    }
+    if !known_group(dh.bin("dh_prime"), dh.num("g")) { fail .Broken("Telegram offers an unknown prime: opentg does not trust it.") }
+    c.skew = dh.num("server_time") - std.time.wall_ns() / 1_000_000_000
+    c.last_id = 0
+
+    let prime = opentg.big.from_bytes(dh.bin("dh_prime"))
+    let m = opentg.big.Mod.new(prime)
+    let ga = opentg.big.from_bytes(dh.bin("g_a"))
+    if !sound(ga, prime) { fail .Broken("Telegram's half of the key is not safe.") }
+    let g: [u64; 32] = [0; 32]
+    g[0] = dh.num("g").to_u64()
+    let b = random(256)?
+    let gb = m.pow(g, b)
+    if !sound(gb, prime) { fail .Broken("This side's half of the key is not safe: try again.") }
+    let auth = opentg.big.to_bytes(m.pow(ga, b))
+    let half = coded(s, opentg.tl.obj("mt_client_DH_inner_data", [
+        opentg.tl.raw("nonce", nonce), opentg.tl.raw("server_nonce", theirs), opentg.tl.int("retry_id", 0), opentg.tl.raw("g_b", opentg.big.to_bytes(gb)),
+    ]))?
+    let reply = opentg.crypto.cat([opentg.crypto.sha1(half), half])
+    reply.push_bytes(random((16 - reply.len() % 16) % 16)?)
+    opentg.crypto.ige_encrypt(key, iv, mut reply)
+    let done = c.ask_plain(s, opentg.tl.obj("mt_set_client_DH_params", [
+        opentg.tl.raw("nonce", nonce), opentg.tl.raw("server_nonce", theirs), opentg.tl.raw("encrypted_data", reply),
+    ]))?
+    let id = opentg.crypto.sha1(auth)
+    let proof = opentg.crypto.sha1(opentg.crypto.cat([fresh, [1u8], id.view_of()[0..8]]))
+    if !done.is("mt_dh_gen_ok") || done.bin("nonce") != nonce || done.bin("server_nonce") != theirs || done.bin("new_nonce_hash1") != proof.view_of()[4..20] {
+        fail .Broken("Telegram did not confirm the key: try again.")
+    }
+    c.key_id = opentg.crypto.cat([id.view_of()[12..20]])
+    c.key = auth
+    let salt = opentg.crypto.xor(fresh.view_of()[0..8], theirs.view_of()[0..8])
+    let from = opentg.tl.Cursor { pos: 0 }
+    c.salt = (try opentg.tl.i64_at(salt, mut from)).ok() ?? 0
+}

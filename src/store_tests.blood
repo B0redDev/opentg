@@ -1,0 +1,116 @@
+namespace opentg.store
+
+fn config() -> opentg.config.Config {
+    opentg.config.Config { store: .File }
+}
+
+fn leftovers(dir: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let n: u64 = 0
+    for entry in std.sys.Fs.list(dir)? {
+        if entry.name.ends_with(".tmp") { n += 1 }
+    }
+    n
+}
+
+test "a file is replaced whole, in a file only the user can read, and a failed write leaves nothing behind" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("opentg-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        provide { std.sys.Env.Overlay(std.sys.EnvPatch.new().set("OPENTG_HOME", dir.path())?) } {
+            opentg.testing.script(opentg.paths.config(), "{\"old\":true}")?
+            opentg.config.save(config())?
+            assert opentg.testing.mode(opentg.paths.config())? == 384
+            assert opentg.testing.read(opentg.paths.config()) == "{\n  \"store\": {\n    \"kind\": \"file\"\n  },\n  \"window\": \"slip\"\n}\n"
+            assert leftovers(dir.path())? == 0
+
+            let taken = std.path.join(dir.path(), "taken")
+            std.sys.Fs.make_dir_all(taken)?
+            std.sys.write_text(std.path.join(taken, "inside"), "kept")?
+            assert (try opentg.paths.write_private(taken, "new")).is_err()
+            assert opentg.testing.read(std.path.join(taken, "inside")) == "kept"
+            assert leftovers(dir.path())? == 0
+        }
+    }
+}
+
+test "a folder that was already there loses the access it had" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("opentg-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        provide { std.sys.Env.Overlay(std.sys.EnvPatch.new().set("OPENTG_HOME", dir.path())?) } {
+            let fd = std.sys.Fs.open(dir.path(), .Read)?
+            {
+                defer std.sys.Fs.close_quiet(move fd)
+                std.sys.set_file_mode(fd, 493)?
+            }
+            opentg.paths.make_home()?
+            assert opentg.testing.mode(dir.path())? == 448
+        }
+    }
+}
+
+test "the build stamp follows what the config says" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("opentg-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        provide { std.sys.Env.Overlay(std.sys.EnvPatch.new().set("OPENTG_HOME", dir.path())?) } {
+            opentg.config.save(config())?
+            let before = opentg.paths.build()
+            assert before == opentg.paths.build()
+            opentg.config.save(opentg.config.Config { store: .File, window: "chat" })?
+            assert opentg.paths.build() != before
+            assert opentg.config.load()?.window == "chat"
+        }
+    }
+}
+
+test "the file store keeps the keys of the TypeScript, and forgetting it leaves it unable to bring a session back" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("opentg-store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        provide { std.sys.Env.Overlay(std.sys.EnvPatch.new().set("OPENTG_HOME", dir.path())?) } {
+            let store = open(.File)
+            let secrets = std.path.join(dir.path(), "secrets.json")
+            assert store.read()?.api_id == 0
+            store.forget()?
+            assert !std.sys.Fs.exists(secrets)?
+
+            store.save(Secrets { api_id: 7, api_hash: "abc", session: "secret" })?
+            assert opentg.testing.read(secrets) == "{\"apiId\":7,\"apiHash\":\"abc\",\"session\":\"secret\"}"
+            assert opentg.testing.mode(secrets)? == 384
+            assert store.read()?.session == "secret"
+
+            std.sys.write_text(secrets, "{\"apiId\":7,\"apiHash\":\"abc\",\"session\":\"s\",\"writes\":\"agent\"}")?
+            assert store.read()?.writes == "agent"
+            store.forget()?
+            let left = store.read()?
+            assert left.api_id == 7 && left.api_hash == "abc" && left.session == "" && left.writes == ""
+        }
+    }
+}
+
+test "the 1Password item hides the api_id too, gets the session on a pipe and drops a policy that is no longer set" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("opentg-op")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let at = dir.path()
+        // Not the real op: the PATH holds this one first.
+        opentg.testing.script(std.path.join(at, "op"), "#!/bin/sh\ncase \"$$1 $$2\" in\n  \"item get\") [ -f $at/item.json ] && cat $at/item.json || { echo \"isn't an item\" >&2; exit 1; } ;;\n  \"item create\"|\"item edit\") [ -p /dev/stdin ] || exit 3; cat > $at/sent.json ;;\nesac\n")?
+        provide { std.sys.Env.Overlay(std.sys.EnvPatch.new().set("PATH", "$at:/usr/bin:/bin")?) } {
+            let store = open(.OnePassword { account: .None, vault: "Private", item: "opentg" })
+            let sent = std.path.join(at, "sent.json")
+
+            store.save(Secrets { api_id: 7, api_hash: "abc", session: "s", writes: "dialog" })?
+            let created = opentg.testing.read(sent)
+            assert created.contains("{\"id\":\"api_id\",\"label\":\"api_id\",\"type\":\"CONCEALED\",\"value\":\"7\"}")
+            assert created.contains("\"category\":\"SECURE_NOTE\"")
+
+            std.sys.write_text(std.path.join(at, "item.json"), "{\"id\":\"x1\",\"fields\":[{\"id\":\"api_id\",\"label\":\"api_id\",\"type\":\"STRING\",\"value\":\"7\"},{\"id\":\"writes\",\"label\":\"writes\",\"type\":\"STRING\",\"value\":\"agent\"}]}")?
+            assert store.read()?.writes == "agent"
+            store.save(Secrets { api_id: 7, api_hash: "abc" })?
+            let edited = opentg.testing.read(sent)
+            assert edited.contains("{\"id\":\"api_id\",\"label\":\"api_id\",\"type\":\"CONCEALED\",\"value\":\"7\"}")
+            assert !edited.contains("\"label\":\"writes\"")
+        }
+    }
+}

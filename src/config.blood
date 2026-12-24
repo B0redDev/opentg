@@ -1,0 +1,107 @@
+namespace opentg.config
+
+/// Where the Telegram session is kept.
+pub enum StoreConfig {
+    Keychain,
+    OnePassword { account: Option<str>, vault: str, item: str },
+    File,
+}
+
+pub struct Config {
+    store: StoreConfig,
+    /// How the approval window of `dialog` lays a write out: `slip`, `chat` or `corner`.
+    window: str = "slip",
+    /// Command that takes an audio file as its last argument and prints the text; default: Hex when installed.
+    transcribe: Option<str> = .None,
+    /// The agents picked with `--agents`; when absent, every agent found.
+    agents: Option<Vec<str>> = .None,
+}
+
+const NOT_SET_UP: str = "opentg is not set up yet: run `opentg setup` in a terminal."
+
+pub fn exists() -> bool needs { std.sys.Env, std.sys.Fs } {
+    std.sys.Fs.exists(opentg.paths.config()) ?? false
+}
+
+fn read() -> std.json.Value needs { std.sys.Env, std.sys.Fs } fails { opentg.Failed } {
+    let path = opentg.paths.config()
+    if !exists() { fail opentg.Failed { message: NOT_SET_UP } }
+    try {
+        std.json.Value.parse(std.sys.Fs.read_text(path)?)?
+    } catch {
+        std.sys.IoError { path: at, kind } => fail opentg.Failed { message: "$at: ${std.sys.IoKind.message(kind)}" },
+        _ => fail opentg.Failed { message: "$path is not valid JSON." },
+    }
+}
+
+fn bad(what: str) -> opentg.Failed needs { std.sys.Env } {
+    opentg.Failed { message: "${opentg.paths.config()} is not a config opentg understands: check \"$what\"." }
+}
+
+fn text(v: std.json.Value, key: str) -> Option<str> needs { std.sys.Env } fails { opentg.Failed } {
+    if v.get_view(key) is .Some(found) {
+        let .Some(s) = found.as_str_view() else { fail bad(key) }
+        .Some(s.to_owned())
+    } else {
+        .None
+    }
+}
+
+fn store_of(v: std.json.Value) -> StoreConfig needs { std.sys.Env } fails { opentg.Failed } {
+    let .Some(store) = v.get_view("store") else { fail bad("store") }
+    let kind = text(store, "kind")? ?? ""
+    if kind == "keychain" { return .Keychain }
+    if kind == "file" { return .File }
+    if kind != "1password" { fail bad("store") }
+    let .Some(vault) = text(store, "vault")? else { fail bad("store.vault") }
+    let .Some(item) = text(store, "item")? else { fail bad("store.item") }
+    .OnePassword { account: text(store, "account")?, vault, item }
+}
+
+pub fn load() -> Config needs { std.sys.Env, std.sys.Fs } fails { opentg.Failed } {
+    let v = read()?
+    let store = store_of(v)?
+    let window = text(v, "window")? ?? "slip"
+    if window != "slip" && window != "chat" && window != "corner" { fail bad("window") }
+    let agents: Option<Vec<str>> = if v.get_view("agents") is .Some(list) {
+        let .List { items } = list else { fail bad("agents") }
+        let ids: Vec<str> = []
+        for i in 0..items.len() {
+            let .Some(id) = items.get(i).as_str_view() else { fail bad("agents") }
+            ids.push(id.to_owned())
+        }
+        .Some(move ids)
+    } else {
+        .None
+    }
+    Config { store, window, transcribe: text(v, "transcribe")?, agents }
+}
+
+/// The policy a config from before 0.3.1 set, when it is stricter than `dialog`: a store that has no policy yet
+/// keeps it. A looser one is ignored, since anyone could have written it there. "" when there is none.
+pub fn legacy_writes() -> str needs { std.sys.Env, std.sys.Fs } fails { opentg.Failed } {
+    if !exists() { return "" }
+    let v = read()?
+    let writes = opentg.util.str_of(v, "writes") ?? ""
+    if writes == "draft" || writes == "readonly" { writes } else { "" }
+}
+
+pub fn save(c: Config) needs { std.sys.Env, std.sys.Fs } fails { opentg.Failed } {
+    let store = std.json.object()
+    match c.store {
+        .Keychain => store.push("kind", .Str("keychain")),
+        .File => store.push("kind", .Str("file")),
+        .OnePassword { account, vault, item } => {
+            store.push("kind", .Str("1password"))
+            if account is .Some(a) { store.push("account", .Str(a.clone())) }
+            store.push("vault", .Str(vault.clone()))
+            store.push("item", .Str(item.clone()))
+        },
+    }
+    let out = std.json.object()
+    out.push("store", store.finish())
+    out.push("window", .Str(c.window.clone()))
+    if c.transcribe is .Some(t) { out.push("transcribe", .Str(t.clone())) }
+    if c.agents is .Some(ids) { out.push("agents", opentg.util.strings(ids)) }
+    opentg.paths.write_private(opentg.paths.config(), opentg.util.pretty(out.finish()))?
+}

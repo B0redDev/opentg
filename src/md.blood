@@ -1,0 +1,467 @@
+// The Markdown of mtcute's `md`, ported from @mtcute/markdown-parser 0.32.9 with its quirks.
+namespace opentg.md
+
+/// `kind` is the TL constructor. A mention, custom emoji or date keeps its `tg://` address in `url`.
+pub struct Entity { kind: str, offset: i64, length: i64, url: str, lang: str }
+
+/// Offsets and lengths are in UTF-16 units.
+pub struct Parsed { text: str, entities: Vec<Entity> }
+
+// The entities still open for one kind of marker, in the order the kinds first appeared.
+priv struct Stack { name: str, open: Vec<Entity> }
+
+// An element whose text is read again as plain text if it never closes: which one, and how many entities preceded it.
+priv struct Capture { name: str, tag: str, entities: u64 }
+
+// The parser works on UTF-16 units, as the JavaScript one does.
+priv struct State {
+    text: Vec<u32>,
+    entities: Vec<Entity>,
+    stacks: Vec<Stack>,
+    code: bool = false,
+    pre: bool = false,
+    link: bool = false,
+    link_url: bool = false,
+    url: Vec<u32>,
+    quote_start: Option<i64> = Option<i64>.None,
+    quote: Option<Entity> = Option<Entity>.None,
+    capture: Option<Capture> = Option<Capture>.None,
+    captured: Vec<Vec<u32>>,
+}
+
+priv fn entity(kind: str, offset: i64) -> Entity {
+    Entity { kind: kind.clone(), offset, length: 0, url: "", lang: "" }
+}
+
+pub fn parse(s: str) -> Parsed {
+    let input = units_of(s)
+    let st = State { text: Vec.with_capacity(input.len()), entities: [], stacks: [], url: [], captured: [] }
+    feed(mut st, input[0..input.len()])
+    close_open(mut st)
+    close_quote_line(mut st, st.text.len().to_i64())
+    if st.quote is .Some(quote) {
+        st.entities.push(copy_of(quote))
+    }
+    finish(st)
+}
+
+priv fn units_of(s: str) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(s.len())
+    for c in s.chars() {
+        let point: u32 = c
+        if point < 0x10000 {
+            out.push(point)
+        } else {
+            out.push(0xd800 + ((point - 0x10000) >> 10))
+            out.push(0xdc00 + ((point - 0x10000) & 0x3ff))
+        }
+    }
+    out
+}
+
+// Half a surrogate pair, which only a marker put back inside one can leave, reads as U+FFFD.
+priv fn str_of(units: [u32]) -> str {
+    let out = std.text.with_capacity(units.len())
+    let i: u64 = 0
+    while i < units.len() {
+        let unit = units[i]
+        if unit >= 0xd800 && unit < 0xdc00 && i + 1 < units.len() && units[i + 1] >= 0xdc00 && units[i + 1] < 0xe000 {
+            out.push_scalar(0x10000 + ((unit - 0xd800) << 10) + (units[i + 1] - 0xdc00))
+            i += 2
+        } else {
+            out.push_scalar(unit)
+            i += 1
+        }
+    }
+    out
+}
+
+priv fn copy_of(e: Entity) -> Entity {
+    Entity { kind: e.kind.clone(), offset: e.offset, length: e.length, url: e.url.clone(), lang: e.lang.clone() }
+}
+
+priv fn append(mut st: State, s: str) {
+    for unit in units_of(s) {
+        st.text.push(unit)
+    }
+}
+
+priv fn stack(mut st: State, name: str) -> u64 {
+    for i in 0..st.stacks.len() {
+        if st.stacks[i].name == name { return i }
+    }
+    st.stacks.push(Stack { name: name.clone(), open: [] })
+    st.stacks.len() - 1
+}
+
+priv fn push_open(mut st: State, name: str, move e: Entity) {
+    let i = stack(mut st, name)
+    st.stacks[i].open.push(e)
+}
+
+// Only called for a marker that is open.
+priv fn pop_open(mut st: State, name: str) -> Entity {
+    let i = stack(mut st, name)
+    try { st.stacks[i].open.pop()? } catch { NotFound => entity("", 0) }
+}
+
+priv fn close_quote_line(mut st: State, line_end: i64) {
+    let .Some(start) = st.quote_start else { return }
+    st.quote_start = Option<i64>.None
+    if st.quote is .Some(prev) {
+        // A quoted line right after another joins it.
+        if start - 1 == prev.offset + prev.length {
+            let joined = copy_of(prev)
+            joined.length = line_end - joined.offset
+            st.quote = .Some(joined)
+            return
+        }
+        st.entities.push(copy_of(prev))
+    }
+    let quote = entity("messageEntityBlockquote", start)
+    quote.length = line_end - start
+    st.quote = .Some(quote)
+}
+
+priv fn capture_from(mut st: State, name: str, tag: str) {
+    st.capture = .Some(Capture { name: name.clone(), tag: tag.clone(), entities: st.entities.len() })
+    st.captured = []
+}
+
+priv fn at_is(text: [u32], at: u64, c: u32) -> bool { at < text.len() && text[at] == c }
+
+priv fn style_of(c: u32) -> str {
+    if c == '_' { "Italic" }
+    else if c == '*' { "Bold" }
+    else if c == '-' { "Underline" }
+    else if c == '~' { "Strike" }
+    else if c == '|' { "Spoiler" }
+    else { "" }
+}
+
+priv fn marker_of(name: str) -> str {
+    match name {
+        "Italic" => "__",
+        "Bold" => "**",
+        "Underline" => "--",
+        "Strike" => "~~",
+        "Spoiler" => "||",
+        _ => "[",
+    }
+}
+
+priv fn feed(mut st: State, text: [u32]) {
+    let len = text.len()
+    let pos: u64 = 0
+    let capture_start = if st.capture.is_some() { Option<u64>.Some(0) } else { Option<u64>.None }
+    while pos < len {
+        let c = text[pos]
+        if c == '\\' {
+            // A backslash at the very end stays (the TypeScript appends the word "undefined" there).
+            let escaped = if pos + 1 < len { text[pos + 1] } else { c }
+            if st.link_url { st.url.push(escaped) } else { st.text.push(escaped) }
+            pos += 2
+            continue
+        }
+        if st.code {
+            if c == '`' {
+                close(mut st, "code")
+                st.code = false
+                st.capture = Option<Capture>.None
+            } else {
+                st.text.push(c)
+            }
+            pos += 1
+            continue
+        }
+        if st.pre {
+            if c == '`' || (c == '\n' && at_is(text, pos + 1, '`')) {
+                let fence = if c == '\n' { pos + 1 } else { pos }
+                if at_is(text, fence + 1, '`') && at_is(text, fence + 2, '`') {
+                    close(mut st, "pre")
+                    st.pre = false
+                    st.capture = Option<Capture>.None
+                    pos = fence + 3
+                    continue
+                }
+            }
+            pos += 1
+            st.text.push(c)
+            continue
+        }
+        if st.link && c == ']' {
+            let link = pop_open(mut st, "link")
+            st.link = false
+            if !at_is(text, pos + 1, '(') {
+                // Not a link after all: the brackets are text.
+                try {
+                    st.text.insert(link.offset.to_u64(), '[')?
+                } catch { NotFound => st.text.push('[') }
+                st.text.push(']')
+                pos += 1
+                continue
+            }
+            pos += 2
+            st.link_url = true
+            push_open(mut st, "link", link)
+            capture_from(mut st, "link", "](")
+            capture_start = .Some(pos)
+            continue
+        }
+        if st.link_url {
+            pos += 1
+            if c != ')' {
+                st.url.push(c)
+                continue
+            }
+            let link = pop_open(mut st, "link")
+            let url = str_of(st.url[0..st.url.len()])
+            st.url = []
+            st.link_url = false
+            st.capture = Option<Capture>.None
+            if url.is_empty() { continue }
+            link.length = st.text.len().to_i64() - link.offset
+            set_link(mut link, url)
+            st.entities.push(link)
+            continue
+        }
+        if c == '[' && !st.link {
+            pos += 1
+            st.link = true
+            push_open(mut st, "link", entity("", st.text.len().to_i64()))
+            continue
+        }
+        if c == '`' {
+            if at_is(text, pos + 1, '`') && at_is(text, pos + 2, '`') {
+                pos += 3
+                let from = pos
+                while pos < len && text[pos] != '\n' {
+                    pos += 1
+                }
+                let language = str_of(text[std.num.min(from, len)..std.num.min(pos, len)])
+                pos += 1
+                if pos > len {
+                    // No line break: the backticks are text and what follows is read as usual.
+                    append(mut st, "```")
+                    let rest = units_of(language)
+                    feed(mut st, rest[0..rest.len()])
+                } else {
+                    let pre = entity("messageEntityPre", st.text.len().to_i64())
+                    pre.lang = language.clone()
+                    push_open(mut st, "pre", pre)
+                    st.pre = true
+                    capture_from(mut st, "pre", "```$language\n")
+                    capture_start = .Some(pos)
+                }
+            } else {
+                pos += 1
+                push_open(mut st, "code", entity("messageEntityCode", st.text.len().to_i64()))
+                st.code = true
+                capture_from(mut st, "code", "`")
+                capture_start = .Some(pos)
+            }
+            continue
+        }
+        if at_is(text, pos + 1, c) {
+            let style = style_of(c)
+            if !style.is_empty() {
+                let i = stack(mut st, style)
+                if st.stacks[i].open.is_empty() {
+                    st.stacks[i].open.push(entity("messageEntity$style", st.text.len().to_i64()))
+                } else {
+                    close(mut st, style)
+                }
+                pos += 2
+                continue
+            }
+        }
+        if c == '\n' {
+            if !st.text.is_empty() { st.text.push('\n') }
+            pos += 1
+            while pos < len && (text[pos] == ' ' || text[pos] == '\t') {
+                pos += 1
+            }
+            close_quote_line(mut st, st.text.len().to_i64() - 1)
+            continue
+        }
+        if c == '>' && (st.text.is_empty() || st.text[st.text.len() - 1] == '\n') {
+            st.quote_start = .Some(st.text.len().to_i64())
+            pos += 1
+            continue
+        }
+        if c == ' ' && st.quote_start is .Some(start) && start == st.text.len().to_i64() {
+            pos += 1
+            continue
+        }
+        st.text.push(c)
+        pos += 1
+    }
+    if st.capture.is_some() && capture_start is .Some(from) {
+        let chunk: Vec<u32> = [text[i] for i in std.num.min(from, len)..len]
+        st.captured.push(chunk)
+    }
+}
+
+priv fn close(mut st: State, name: str) {
+    let e = pop_open(mut st, name)
+    e.length = st.text.len().to_i64() - e.offset
+    st.entities.push(e)
+}
+
+priv fn digits_from(s: str, from: u64) -> u64 {
+    let i = from
+    while i < s.len() && s.byte(i) >= '0' && s.byte(i) <= '9' {
+        i += 1
+    }
+    i
+}
+
+priv fn hex_from(s: str, from: u64) -> u64 {
+    let i = from
+    while i < s.len() {
+        let b = s.byte(i)
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')) { break }
+        i += 1
+    }
+    i
+}
+
+// `tg://user?id=N`, with or without `&hash=HEX`.
+priv fn mention_kind(url: str) -> str {
+    let prefix = "tg://user?id="
+    if !url.starts_with(prefix) { return "" }
+    let end = digits_from(url, prefix.len())
+    if end == prefix.len() { return "" }
+    if end == url.len() { return "messageEntityMentionName" }
+    if url.byte(end) != '&' { return "" }
+    if url[end..url.len()].starts_with("&hash=") {
+        let from = end + 6
+        if from < url.len() && url.byte(from) == '-' { from += 1 }
+        let stop = hex_from(url, from)
+        if stop > from && (stop == url.len() || url.byte(stop) == '&') { return "inputMessageEntityMentionName" }
+    }
+    "messageEntityMentionName"
+}
+
+priv fn starts_number(url: str, prefix: str, signed: bool) -> bool {
+    if !url.starts_with(prefix) { return false }
+    let from = prefix.len()
+    if signed && from < url.len() && url.byte(from) == '-' { from += 1 }
+    digits_from(url, from) > from
+}
+
+priv fn set_link(mut e: Entity, move url: str) {
+    let mention = mention_kind(url)
+    if !mention.is_empty() {
+        e.kind = mention
+    } else if starts_number(url, "tg://emoji?id=", true) {
+        e.kind = "messageEntityCustomEmoji"
+    } else if starts_number(url, "tg://time?unix=", false) {
+        e.kind = "messageEntityFormattedDate"
+    } else {
+        e.kind = "messageEntityTextUrl"
+        if url.starts_with("//") {
+            e.url = "http:$url"
+            return
+        }
+    }
+    e.url = url
+}
+
+// Puts `literal` back into the text, moving or stretching the entities around it.
+priv fn insert_literal(mut st: State, at: i64, literal: str) {
+    let extra = units_of(literal)
+    let n = extra.len().to_i64()
+    let cut = std.num.min(at.to_u64(), st.text.len())
+    let text: Vec<u32> = Vec.with_capacity(st.text.len() + extra.len())
+    for i in 0..cut { text.push(st.text[i]) }
+    for c in extra { text.push(c) }
+    for i in cut..st.text.len() { text.push(st.text[i]) }
+    st.text = text
+    for e in mut st.entities {
+        stretch(mut e, at, n)
+    }
+    if st.quote is .Some(quote) {
+        let moved = copy_of(quote)
+        stretch(mut moved, at, n)
+        st.quote = .Some(moved)
+    }
+    for s in mut st.stacks {
+        for e in mut s.open {
+            if e.offset >= at { e.offset += n }
+        }
+    }
+    if st.quote_start is .Some(start) && start >= at { st.quote_start = .Some(start + n) }
+}
+
+priv fn stretch(mut e: Entity, at: i64, n: i64) {
+    if e.offset >= at {
+        e.offset += n
+    } else if e.offset + e.length > at {
+        e.length += n
+    }
+}
+
+// What never closed goes back into the text as typed.
+priv fn close_open(mut st: State) {
+    while true {
+        if st.capture is .Some(capture) {
+            let name = capture.name.clone()
+            let tag = capture.tag.clone()
+            let count = capture.entities
+            st.capture = Option<Capture>.None
+            st.code = false
+            st.pre = false
+            st.link = false
+            st.link_url = false
+            st.url = []
+            let e = pop_open(mut st, name)
+            st.entities.truncate(count)
+            if name == "link" {
+                insert_literal(mut st, e.offset, "[")
+            } else {
+                st.text.truncate(std.num.min(e.offset.to_u64(), st.text.len()))
+            }
+            append(mut st, tag)
+            let chunks = std.mem.take(mut st.captured)
+            for chunk in chunks {
+                feed(mut st, chunk[0..chunk.len()])
+            }
+            continue
+        }
+        let name = ""
+        for s in st.stacks {
+            if !s.open.is_empty() {
+                name = s.name.clone()
+                break
+            }
+        }
+        if name.is_empty() { break }
+        if name == "link" { st.link = false }
+        let e = pop_open(mut st, name)
+        insert_literal(mut st, e.offset, marker_of(name))
+    }
+}
+
+// Trims the text and keeps the entities inside it.
+priv fn finish(move st: State) -> Parsed {
+    let from: u64 = 0
+    while from < st.text.len() && opentg.text.is_space(st.text[from]) {
+        from += 1
+    }
+    let to = st.text.len()
+    while to > from && opentg.text.is_space(st.text[to - 1]) {
+        to -= 1
+    }
+    let trimmed = from.to_i64()
+    let len = (to - from).to_i64()
+    let entities: Vec<Entity> = []
+    for e in st.entities {
+        let out = copy_of(e)
+        out.offset -= std.num.min(e.offset, trimmed)
+        out.length -= std.num.max(trimmed - e.offset, 0)
+        if out.offset + out.length > len { out.length = len - out.offset }
+        if out.length > 0 { entities.push(out) }
+    }
+    Parsed { text: str_of(st.text[from..to]), entities }
+}

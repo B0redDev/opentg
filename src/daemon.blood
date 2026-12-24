@@ -1,0 +1,246 @@
+namespace opentg.daemon
+
+/// Calls running at once; a ping or a stop does not count.
+pub const BUSY: u64 = 16
+/// Threads that take connections: the ones past BUSY answer a ping, a stop, or that it is full.
+// ponytail: a fixed pool; 8 clients connected and silent beside 16 calls delay a ping by up to SENDING_NS.
+const WORKERS: u64 = 24
+/// How long a client may take to send its request.
+const SENDING_NS: u64 = 10_000_000_000
+/// How long a stopping daemon lets the calls in flight finish.
+const DRAIN_NS: u64 = 15_000_000_000
+
+const GAVE_UP: str = "The opentg daemon gave up waiting. If this was a write, look in the chat before trying it again."
+
+/// Runs a tool: `opentg.handlers` in the daemon, a fake in a test.
+pub shareable service opentg.daemon.Handlers {
+    fn run(tool: str, args: std.json.Value, mcp: bool) -> str fails { opentg.Failed };
+}
+
+pub layer opentg.daemon.Handlers.Live: opentg.daemon.Handlers needs { opentg.tg.Tg, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    fn run(tool: str, args: std.json.Value, mcp: bool) -> str fails { opentg.Failed } {
+        opentg.handlers.run(tool, args, mcp)?
+    }
+}
+
+struct State {
+    stamp: str,
+    stopping: std.sync.Atomic<bool>,
+    running: std.sync.Atomic<u64>,
+}
+
+/// Runs the daemon until it is told to stop; answers the exit status. It connects to Telegram before it listens,
+/// so a daemon that answers can do the work.
+pub fn serve() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { opentg.Failed } {
+    opentg.paths.make_home()?
+    // Two starts at once must not both find the socket free, or one removes the other's.
+    let path = std.path.join(opentg.paths.home(), "start.lock")
+    let lock = try { std.sys.Fs.open(path, .ReadWriteCreate)? } catch { e => fail opentg.Failed.io(e) }
+    defer std.sys.Fs.close_quiet(move lock)
+    try { std.sys.Fs.lock(lock, .Exclusive)? } catch { e => fail opentg.Failed.io(e) }
+    if opentg.rpc.up() {
+        std.sys.Stdio.eprintln("The opentg daemon is already running.")
+        return 0
+    }
+    let status: std.sync.Atomic<u32> = std.sync.Atomic.new(0)
+    opentg.live.with_client() { client => under(client, lock, status) }?
+    status.load(.SeqCst).to_u8()
+}
+
+/// The daemon with the connection under it. A function of its own: a layer is not wired inside a closure.
+fn under(client: opentg.tg.Handle, lock: std.os.Fd, status: std.sync.Atomic<u32>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+    provide { opentg.tg.Tg.Live(client), opentg.daemon.Handlers.Live } {
+        if (try listen(lock)) is .Err(e) {
+            std.sys.Stdio.eprintln(e.message)
+            status.store(1, .SeqCst)
+        }
+    }
+}
+
+fn listen(lock: std.os.Fd) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, opentg.daemon.Handlers } fails { opentg.Failed } {
+    let socket = opentg.paths.socket()
+    let stamp = opentg.paths.build()
+    let listener = try {
+        // A socket file left by a dead daemon is in the way.
+        if std.sys.Fs.exists(socket)? { std.sys.Fs.remove(socket)? }
+        std.sys.Unix.listen_with_mode(socket, 128, 384)?
+    } catch {
+        e => fail opentg.Failed.io(e),
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    // Listening: the next start finds this daemon. The close at the end of `serve` unlocks it otherwise.
+    let _ = try std.sys.Fs.lock(lock, .Unlock)
+    serve_on(listener, socket, stamp)?
+}
+
+/// Answers on `listener`, the socket at `socket`, until a stop that names no build or `stamp`.
+pub fn serve_on(listener: std.os.Fd, socket: str, stamp: str) needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, opentg.daemon.Handlers } fails { opentg.Failed } {
+    let state = State { stamp: stamp.clone(), stopping: std.sync.Atomic.new(false), running: std.sync.Atomic.new(0) }
+    // What a worker writes to wakes the loop that accepts.
+    let (wake, wake_from) = try { std.sys.Unix.pair()? } catch { e => fail opentg.Failed.io(e) }
+    defer std.sys.Net.close_quiet(move wake)
+    defer std.sys.Net.close_quiet(move wake_from)
+    let queue: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(0)
+    let failure: Option<std.sys.IoError> = .None
+    scope {
+        let workers = fork {
+            std.tasks.parallel_for(WORKERS) { _ => worker(queue, state, wake_from) }
+        }
+        let accepted = try accept(listener, wake, queue, state)
+        if accepted is .Err(e) { failure = .Some(e.clone()) }
+        // Stop listening at once, so no new call lands on a dying daemon, but let the work in flight
+        // finish, for a while: a call the daemon already gave up on may still be running.
+        let _ = try std.sys.Fs.remove(socket)
+        let began = std.sys.Clock.now()
+        while state.running.load(.SeqCst) > 0 {
+            if std.sys.Clock.now() - began > DRAIN_NS { std.sys.Process.exit(0) }
+            std.sys.Clock.sleep(std.time.millis(20))
+        }
+        std.sync.Channel.close(queue)
+        std.tasks.Task.join_ok(move workers)
+    }
+    std.sync.Channel.close_drain(move queue) { move conn => std.sys.Net.close_quiet(move conn) }
+    if failure is .Some(e) { fail opentg.Failed.io(e) }
+}
+
+fn accept(listener: std.os.Fd, wake: std.os.Fd, queue: std.sync.Channel<std.os.Fd>, state: State) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let p = std.sys.Poll.open()?
+    defer opentg.util.close_poller(mut p)
+    std.sys.Poll.register_fd(mut p, listener.borrow(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
+    std.sys.Poll.register_fd(mut p, wake.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = []
+    while !state.stopping.load(.SeqCst) {
+        let _ = std.sys.Poll.wait(mut p, mut events, .None)?
+        for event in events {
+            if event.token.raw != 0 { continue }
+            let accepted = try std.sys.Net.accept(listener)
+            match move accepted {
+                .Ok(conn) => match move std.sync.Channel.send(queue, move conn) {
+                    .Ok(_) => {},
+                    .Err(refused) => discard(move refused),
+                },
+                // Out of descriptors: the listener stays ready, so wait rather than spin.
+                .Err(_) => std.sys.Clock.sleep(std.time.millis(50)),
+            }
+        }
+    }
+}
+
+/// A connection nobody will take: only once the queue is closed.
+fn discard(move refused: std.sync.SendError<std.os.Fd>) needs { std.sys.Net } {
+    match move refused {
+        .Full { item } => std.sys.Net.close_quiet(move item),
+        .Closed { item } => std.sys.Net.close_quiet(move item),
+    }
+}
+
+fn worker(queue: std.sync.Channel<std.os.Fd>, state: State, wake: std.os.Fd) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, opentg.daemon.Handlers } {
+    loop {
+        let next = try std.sync.Channel.recv(queue)
+        match move next {
+            .Ok(conn) => handle(move conn, state, wake),
+            .Err(_) => break,
+        }
+        continue()
+    }
+}
+
+fn reply(conn: std.os.Fd, key: str, text: str) needs { std.sys.Net } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str(key, text)
+    w.end_object()
+    let _ = try std.sys.Net.send(conn, w.finish())
+}
+
+/// The whole request: what the client sent before it shut its side.
+fn request(conn: std.os.Fd) -> std.bytes.Bytes needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { opentg.Failed } {
+    let got = std.bytes.Bytes.new()
+    let deadline = std.sys.Clock.now() + SENDING_NS
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= deadline || !(opentg.util.readable(conn, deadline - now) ?? false) {
+            fail opentg.Failed { message: "The request took too long to arrive: nothing was done." }
+        }
+        let n = try { std.sys.Net.recv(conn, mut got)? } catch {
+            _ => fail opentg.Failed { message: "The request did not arrive: nothing was done." },
+        }
+        if n == 0 { break }
+        if got.len() > opentg.rpc.BODY {
+            fail opentg.Failed { message: "Too much to send in one call: the limit is ${opentg.rpc.BODY} bytes." }
+        }
+        continue()
+    }
+    got
+}
+
+fn handle(move conn: std.os.Fd, state: State, wake: std.os.Fd) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, opentg.daemon.Handlers } {
+    defer std.sys.Net.close_quiet(move conn)
+    let asked = try request(conn)
+    let bytes = match move asked {
+        .Ok(b) => b,
+        .Err(e) => {
+            reply(conn, "error", e.message)
+            return
+        },
+    }
+    let parsed = try std.json.Value.parse_bytes(bytes.view_of())
+    let value: std.json.Value = match move parsed {
+        .Ok(v) => v,
+        .Err(_) => .Null,
+    }
+    let via = opentg.util.str_of(value, "via")
+    let tool = opentg.util.str_of(value, "tool")
+    let known_via = value.get_view("via").is_none() || (via ?? "") == "mcp"
+    let .Some(name) = tool else {
+        reply(conn, "error", "Not a request opentg understands: nothing was done.")
+        return
+    }
+    if !known_via {
+        reply(conn, "error", "Not a request opentg understands: nothing was done.")
+        return
+    }
+    let args: std.json.Value = if value.get_view("args") is .Some(a) { a.to_owned() } else { .Null }
+    if name == "ping" {
+        reply(conn, "ok", state.stamp)
+    } else if name == "stop" {
+        // A call that found the daemon old stops that one: not the newer one that another call just started.
+        if opentg.util.str_of(args, "build") is .Some(build) && build != state.stamp {
+            reply(conn, "ok", "Already replaced.")
+            return
+        }
+        state.stopping.store(true, .SeqCst)
+        reply(conn, "ok", "Stopped.")
+        let _ = try std.sys.Net.send(wake, "x")
+    } else if state.running.fetch_add(1, .SeqCst) >= BUSY {
+        let _ = state.running.fetch_sub(1, .SeqCst)
+        reply(conn, "error", "$BUSY calls are running already: nothing was done. Try again in a moment, or `opentg daemon stop` if they are stuck.")
+    } else {
+        // Counted until the call ends, not until it is given up on: it goes on running.
+        call(conn, name, args, via.is_some())
+        let _ = state.running.fetch_sub(1, .SeqCst)
+    }
+}
+
+fn run(tool: str, args: std.json.Value, mcp: bool, done: std.sync.WaitFlag) -> str needs { opentg.daemon.Handlers } fails { opentg.Failed } {
+    defer std.sync.WaitFlag.notify_all(done)
+    opentg.daemon.Handlers.run(tool, args, mcp)?
+}
+
+fn call(conn: std.os.Fd, tool: str, args: std.json.Value, mcp: bool) needs { std.sys.Net, std.tasks.Tasks, opentg.daemon.Handlers } {
+    let done = std.sync.WaitFlag.new()
+    scope {
+        let work = fork { run(tool, args, mcp, done)? }
+        let late = !std.sync.WaitFlag.wait_timeout(done, opentg.rpc.limit_of(tool) * 1_000_000_000)
+        if late {
+            reply(conn, "error", GAVE_UP)
+            // The client hears no more; a write still waiting for its window must not show it later.
+            let _ = try std.sys.Net.shutdown_write(conn)
+            std.tasks.scope_token().cancel()
+        }
+        match std.tasks.Task.join(move work) {
+            .Ok(text) => if !late { reply(conn, "ok", text) },
+            .Err(e) => if !late { reply(conn, "error", e.message) },
+        }
+    }
+}

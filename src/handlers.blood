@@ -1,0 +1,615 @@
+// The tools: what each command does, checks and answers.
+namespace opentg.handlers
+
+priv fn failed(message: str) -> opentg.Failed { opentg.requests.failed(message) }
+
+/// How far one read looks: chats scanned for a filter, messages a wait returns.
+const CHATS_SCANNED: u64 = 1000
+const WAIT_MESSAGES: u64 = 30
+/// The most recent chats an any-chat wait watches.
+const WAIT_CHATS: u64 = 100
+const SECOND: u64 = 1_000_000_000
+/// An update can be missed (a reconnect, a big group that Telegram does not push): a wait looks again this often.
+const RECHECK: u64 = 20 * SECOND
+const RECHECK_CHANNEL: u64 = 5 * SECOND
+const TRANSCRIBE_SECONDS: i64 = 300
+
+// ---- arguments
+
+priv fn int(a: std.json.Value, key: str) -> i64 {
+    match a.get_view(key) { .Some(v) => v.as_i64() ?? 0, .None => 0 }
+}
+
+priv fn given(a: std.json.Value, key: str) -> bool {
+    match a.get_view(key) { .Some(v) => !v.is_null(), .None => false }
+}
+
+priv fn text(a: std.json.Value, key: str) -> str {
+    match a.get_view(key) { .Some(v) => v.as_str() ?? "", .None => "" }
+}
+
+priv fn on(a: std.json.Value, key: str) -> bool {
+    match a.get_view(key) { .Some(v) => v.as_bool() ?? false, .None => false }
+}
+
+priv fn limit(a: std.json.Value, fallback: u64) -> u64 { if given(a, "limit") { int(a, "limit").to_u64() } else { fallback } }
+
+priv fn ints(a: std.json.Value, key: str) -> Vec<i64> {
+    let out: Vec<i64> = []
+    if a.get_view(key) is .Some(v) {
+        for i in 0..v.len() { if v.at_view(i) is .Some(x) { out.push(x.as_i64() ?? 0) } }
+    }
+    out
+}
+
+priv fn texts(a: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if a.get_view(key) is .Some(v) {
+        for i in 0..v.len() { if v.at_view(i) is .Some(x) { out.push(x.as_str() ?? "") } }
+    }
+    out
+}
+
+/// Telegram delivers login codes in this chat: nothing here may ever read it.
+priv fn readable(id: i64) fails { opentg.Failed } {
+    if id == opentg.chat.SERVICE_CHAT { fail failed("Chat 777000 carries Telegram login codes and is blocked.") }
+}
+
+priv fn label_of(id: i64) -> str needs { opentg.tg.Tg } fails { opentg.Failed } { opentg.chat.label(opentg.requests.peer(id)?) }
+
+priv fn list_ids(ids: [i64]) -> str {
+    let out: Vec<str> = []
+    for id in ids { out.push("#$id") }
+    std.text.join(out, " ")
+}
+
+priv fn some(m: opentg.tl.Value) -> Option<view opentg.tl.Value> { .Some(m) }
+
+/// Runs a tool. `mcp` says that an MCP client asks, whose own prompt the user may not know is off.
+pub fn run(tool: str, args: std.json.Value, mcp: bool) -> str needs { opentg.tg.Tg, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Process } fails { opentg.Failed } {
+    match tool {
+        "status" => { return "Connected to Telegram as ${opentg.tg.Tg.settings().me}." }
+        "policy" => { return opentg.tg.Tg.settings().writes }
+        "logout" => { return logout()? }
+        _ => {}
+    }
+    let .Some(t) = opentg.tools.find(tool) else { fail failed("Unknown tool $tool") }
+    opentg.tools.validate(t, args)?
+    if t.write { return write(t, args, mcp)? }
+    match tool {
+        "telegram_chats" => chats(args)?
+        "telegram_topics" => topics(args)?
+        "telegram_messages" => messages(args)?
+        "telegram_search" => search(args)?
+        "telegram_scheduled" => scheduled(args)?
+        "telegram_wait" => if given(args, "chat_id") { wait(args)? } else { wait_any(args)? }
+        "telegram_download" => {
+            let (chat, id) = (int(args, "chat_id"), int(args, "message_id"))
+            readable(chat)?
+            opentg.files.save(chat, id, opentg.files.locate(chat, id)?)?
+        }
+        "telegram_transcribe" => transcribe(args)?
+        _ => fail failed("Unknown tool $tool")
+    }
+}
+
+/// Logging out cannot send anything, but it cuts the user off: every policy but `agent` asks first.
+priv fn logout() -> str needs { opentg.tg.Tg } fails { opentg.Failed } {
+    let s = opentg.tg.Tg.settings()
+    if s.writes != "agent" {
+        let yes = opentg.tg.Tg.ask(opentg.approval.Approval {
+            layout: s.window, title: "Log opentg out of Telegram?", action: "Log out", danger: true, chat_name: s.me, chat_detail: "this computer",
+            before: [], subject: [], text: "The session ends here. Logging in again needs your phone.", files: [], notes: [],
+        })?
+        if !yes { fail failed("The user did not approve it: still logged in.") }
+    }
+    let _ = opentg.requests.call("auth.logOut", [])?
+    "Logged out."
+}
+
+// ---- reading
+
+const CHATS_HEAD: str = "id\tlabel\tinfo\tlast message"
+
+priv fn chats(a: std.json.Value) -> str needs { opentg.tg.Tg, std.sys.Clock } fails { opentg.Failed } {
+    let (unread, waiting, muted, kind) = (on(a, "unread"), on(a, "waiting"), on(a, "muted"), text(a, "kind"))
+    let most = limit(a, 30)
+    if muted && !unread { fail failed("muted only widens unread: pass unread too.") }
+    if waiting && !kind.is_empty() && kind != "user" { fail failed("waiting lists private chats, so kind $kind matches none.") }
+    let query = text(a, "query")
+    let needle = opentg.text.fold(if query.starts_with("@") { query[1..].clone() } else { query })
+    let named = !needle.is_empty()
+    let filtered = unread || waiting || !kind.is_empty()
+    let now = opentg.chat.now()
+
+    let lines: Vec<str> = []
+    let seen: Set<i64> = Set.new()
+    let scanned: u64 = 0
+    opentg.requests.each_dialog(named, if named || filtered { CHATS_SCANNED } else { most }) { d =>
+        if lines.len() >= most { return false }
+        scanned += 1
+        let p = d.peer
+        let wanted = p.id != opentg.chat.SERVICE_CHAT
+            && (!named || opentg.text.fold(opentg.chat.label(p)).contains(needle))
+            && (kind.is_empty() || p.kind == kind)
+            && (!unread || d.needs_reading(muted, now))
+            && (!waiting || (p.kind == "user" && !p.myself && last_is_theirs(d)))
+        if wanted {
+            let _ = seen.insert(p.id)
+            lines.push(d.row())
+        }
+        true
+    }?
+    if named && !filtered {
+        for p in opentg.tg.Tg.contacts()? {
+            let label = opentg.chat.label(p)
+            if !seen.contains(p.id) && p.id != opentg.chat.SERVICE_CHAT && opentg.text.fold(label).contains(needle) { lines.push("${p.id}\t$label\tcontact, no chat yet\t") }
+        }
+    }
+    let cut = if scanned >= CHATS_SCANNED && lines.len() < most { "Only the $CHATS_SCANNED most recent chats were searched." } else { "" }
+    if lines.is_empty() { return if cut.is_empty() { "No chats match." } else { "No chats match. $cut" } }
+    if !cut.is_empty() { lines.push(cut) }
+    "${opentg.text.UNTRUSTED}$CHATS_HEAD\n${std.text.join(lines, "\n")}"
+}
+
+priv fn last_is_theirs(d: opentg.chat.Dialog) -> bool {
+    match d.last { .Some(m) => !m.has("out"), .None => false }
+}
+
+priv fn topics(a: std.json.Value) -> str needs { opentg.tg.Tg, std.sys.Clock } fails { opentg.Failed } {
+    let chat = int(a, "chat_id")
+    readable(chat)?
+    let rows: Vec<str> = []
+    for t in opentg.requests.topics(chat, text(a, "query"), limit(a, 30))? {
+        let info: Vec<str> = []
+        if t.raw.num("unread_count") > 0 { info.push("${t.raw.num("unread_count")} unread") }
+        if t.raw.num("unread_mentions_count") > 0 { info.push("mentioned") }
+        if t.raw.has("closed") { info.push("closed") }
+        let last = match t.last { .Some(m) => opentg.chat.preview(some(m)), .None => "" }
+        rows.push("${t.raw.num("id")}\t${opentg.text.plain(t.raw.str("title"))}\t${std.text.join(info, ", ")}\t$last")
+    }
+    if rows.is_empty() { return "No topics match." }
+    "${opentg.text.UNTRUSTED}id\ttitle\tinfo\tlast message\n${std.text.join(rows, "\n")}"
+}
+
+priv fn messages(a: std.json.Value) -> str needs { opentg.tg.Tg, std.sys.Clock } fails { opentg.Failed } {
+    let (chat, topic_id, most) = (int(a, "chat_id"), int(a, "topic_id"), limit(a, 30))
+    let (before, around, unread) = (int(a, "before_id"), int(a, "around_id"), on(a, "unread"))
+    if before != 0 && around != 0 { fail failed("before_id and around_id both place the page: pass one.") }
+    if unread && around != 0 { fail failed("unread reads from the newest message back: it takes before_id, not around_id.") }
+    readable(chat)?
+    let since: i64 = if given(a, "since") { opentg.text.moment(text(a, "since"))? } else { std.i64.MIN }
+    let place = if around != 0 {
+        opentg.requests.Page { limit: most, before: around, shift: 0 - ((most + 1) / 2).to_i64() }
+    } else {
+        opentg.requests.Page { limit: most, before }
+    }
+    let page = if topic_id != 0 {
+        opentg.requests.search(chat, opentg.requests.Search { topic: topic_id }, place)?
+    } else {
+        opentg.requests.history(chat, place)?
+    }
+    let dialog = opentg.requests.dialog(chat)?
+    let topic: Option<opentg.requests.Topic> = if topic_id != 0 { opentg.requests.topic(chat, topic_id)? } else { .None }
+    let peer = opentg.requests.peer(chat)?
+
+    // Where the user has read up to: in the topic when it is one, in the chat otherwise.
+    let read: Option<i64> = match topic {
+        .Some(t) => .Some(t.raw.num("read_inbox_max_id"))
+        .None => match dialog { .Some(d) => .Some(d.raw.num("read_inbox_max_id")), .None => .None }
+    }
+    if unread && read is .None { fail failed("No read state for chat $chat: read it without unread.") }
+    let floor: i64 = if unread { read ?? 0 } else { 0 }
+    let fetched = page.len()
+    page.retain { m => m.num("id") > floor && m.num("date") >= since }
+    page.reverse()
+    if unread && page.all({ m => m.has("out") }) { return "Nothing unread in chat $chat ${opentg.chat.label(peer)}." }
+
+    let missing: Vec<i64> = []
+    for m in page {
+        let id = opentg.chat.answered(m)
+        if id != 0 && !missing.contains(id) && !page.any({ x => x.num("id") == id }) { missing.push(id) }
+    }
+    let quoted: Vec<opentg.tl.Value> = []
+    if !missing.is_empty() { for m in opentg.requests.by_id(chat, missing, false)? { if m is .Some(x) { quoted.push(x.clone()) } } }
+
+    let lines: Vec<str> = []
+    let marked = false
+    for m in page {
+        if read is .Some(up_to) {
+            if !marked && !m.has("out") && m.num("id") > up_to {
+                lines.push("--- unread ---")
+                marked = true
+            }
+        }
+        lines.push(line_with(m, page, quoted, topic_id == 0))
+    }
+    let head = "Chat $chat ${opentg.chat.label(peer)}"
+    if topic is .Some(t) { head.push(", topic ${opentg.text.quote(opentg.text.plain(t.raw.str("title")))}") }
+    head.push(": ${page.len()} messages, oldest first.")
+    if dialog is .Some(d) { if peer.id > 0 && !peer.myself { head.push(" They have read up to #${d.raw.num("read_outbox_max_id")}.") } }
+    if !page.is_empty() && page.len() == fetched { head.push(" Older ones: before_id=${page[0].num("id")}.") }
+    "${opentg.text.UNTRUSTED}$head\n${std.text.join(lines, "\n")}"
+}
+
+/// A message's row, with a piece of the one it answers when that is at hand.
+priv fn line_with(m: opentg.tl.Value, page: [opentg.tl.Value], quoted: [opentg.tl.Value], with_topic: bool) -> str needs { opentg.tg.Tg, std.sys.Clock } {
+    let id = opentg.chat.answered(m)
+    if id != 0 {
+        for x in page { if x.num("id") == id { return opentg.chat.line(m, false, with_topic, .Some(x)) } }
+        for x in quoted { if x.num("id") == id { return opentg.chat.line(m, false, with_topic, .Some(x)) } }
+    }
+    opentg.chat.line(m, false, with_topic, .None)
+}
+
+priv fn rows(all: [opentg.tl.Value], with_chat: bool, with_topic: bool) -> str needs { opentg.tg.Tg, std.sys.Clock } {
+    let out: Vec<str> = []
+    for m in all { out.push(opentg.chat.line(m, with_chat, with_topic, .None)) }
+    std.text.join(out, "\n")
+}
+
+priv fn search(a: std.json.Value) -> str needs { opentg.tg.Tg, std.sys.Clock } fails { opentg.Failed } {
+    let one = given(a, "chat_id")
+    let chat = int(a, "chat_id")
+    if one {
+        readable(chat)?
+    } else if given(a, "from_id") || given(a, "topic_id") {
+        fail failed("from_id and topic_id narrow one chat: pass chat_id too.")
+    }
+    let (since, until) = (text(a, "since"), text(a, "until"))
+    if given(a, "since") && given(a, "until") && since > until { fail failed("since $since is after until $until: no day lies between.") }
+    let q = opentg.requests.Search {
+        query: text(a, "query"), topic: int(a, "topic_id"), from: int(a, "from_id"),
+        since: if given(a, "since") { opentg.text.day(since, 0)? } else { 0 },
+        // `until` names a day that counts, so the range ends where the next day begins.
+        until: if given(a, "until") { opentg.text.day(until, 1)? } else { 0 },
+    }
+    let found = if one { opentg.requests.search(chat, q, opentg.requests.Page { limit: limit(a, 20) })? } else { opentg.requests.search_everywhere(q, limit(a, 20))? }
+    found.retain { m => opentg.chat.chat_of(m) != opentg.chat.SERVICE_CHAT }
+    if found.is_empty() { return "No messages match." }
+    "${opentg.text.UNTRUSTED}${rows(found, !one, !given(a, "topic_id"))}"
+}
+
+priv fn scheduled(a: std.json.Value) -> str needs { opentg.tg.Tg, std.sys.Clock } fails { opentg.Failed } {
+    let chat = int(a, "chat_id")
+    readable(chat)?
+    let all = opentg.requests.scheduled(chat)?
+    if all.is_empty() { return "Nothing is scheduled in this chat." }
+    all.sort_by_key { m => m.num("date") }
+    "${opentg.text.UNTRUSTED}Chat $chat ${label_of(chat)?}: ${all.len()} scheduled, by the time they go out.\n${rows(all, false, false)}"
+}
+
+// ---- waiting
+
+/// Looks until `look` finds something or the time is up: at once, at each arrival in `chat` (0: any), and every
+/// `recheck` anyway. People answer in bursts of short messages: a find gives the burst a moment to finish.
+priv fn until_new(chat: i64, seconds: i64, recheck: u64, look: || -> Result<bool, opentg.Failed>) needs { opentg.tg.Tg, std.sys.Clock } fails { opentg.Failed } {
+    let end = std.sys.Clock.now() + seconds.to_u64() * SECOND
+    opentg.tg.Tg.listen(true)?
+    defer { let _ = try opentg.tg.Tg.listen(false) }
+    loop {
+        // Counted before looking, or a message that lands in between goes unnoticed.
+        let mark = opentg.tg.Tg.arrivals(chat)
+        match look() {
+            .Ok(found) => { if found { break } }
+            .Err(e) => { fail opentg.Failed { message: e.message.clone() } }
+        }
+        let again = std.num.min(std.sys.Clock.now() + recheck, end)
+        while opentg.tg.Tg.arrivals(chat) == mark && std.sys.Clock.now() < again { opentg.tg.Tg.pause(SECOND / 4) }
+        if std.sys.Clock.now() >= end { return }
+    }
+    let settled = std.sys.Clock.now() + opentg.tg.Tg.settings().burst
+    while std.sys.Clock.now() < settled { opentg.tg.Tg.pause(SECOND / 4) }
+}
+
+priv fn incoming(chat: i64, since: i64) -> Vec<opentg.tl.Value> needs { opentg.tg.Tg } fails { opentg.Failed } {
+    opentg.requests.history(chat, opentg.requests.Page { limit: WAIT_MESSAGES, after: since })?
+}
+
+priv fn arrived(chat: i64, since: i64) -> bool needs { opentg.tg.Tg } fails { opentg.Failed } {
+    incoming(chat, since)?.any { m => is_new(m, since) }
+}
+
+priv fn is_new(m: opentg.tl.Value, since: i64) -> bool { m.num("id") > since && !m.has("out") }
+
+priv fn wait(a: std.json.Value) -> str needs { opentg.tg.Tg, std.sys.Clock } fails { opentg.Failed } {
+    let chat = int(a, "chat_id")
+    readable(chat)?
+    let seconds: i64 = if given(a, "timeout") { int(a, "timeout") } else { 60 }
+    let since = int(a, "after_id")
+    if !given(a, "after_id") { for m in opentg.requests.history(chat, opentg.requests.Page { limit: 1 })? { since = m.num("id") } }
+    until_new(chat, seconds, if opentg.tg.is_channel(chat) { RECHECK_CHANNEL } else { RECHECK }) {
+        try arrived(chat, since)
+    }?
+    let found = incoming(chat, since)?
+    let full = found.len() >= WAIT_MESSAGES
+    found.retain { m => is_new(m, since) }
+    found.reverse()
+    if found.is_empty() { return "No new message in $seconds s." }
+    let cut = if full { "Only the newest $WAIT_MESSAGES are shown; earlier ones came after #$since: read them with messages and before_id=${found[0].num("id")}.\n" } else { "" }
+    "${opentg.text.UNTRUSTED}$cut${rows(found, false, true)}"
+}
+
+priv fn recent() -> Vec<opentg.chat.Dialog> needs { opentg.tg.Tg } fails { opentg.Failed } {
+    let out: Vec<opentg.chat.Dialog> = []
+    opentg.requests.each_dialog(false, WAIT_CHATS) { d =>
+        out.push(d.clone())
+        true
+    }?
+    out
+}
+
+/// The chats that got something since `start`. A chat counts when its unread count grew: its last message may be
+/// one the user sent since.
+priv fn fresh(start: [opentg.chat.Dialog], began: i64, now: [opentg.chat.Dialog]) -> Vec<opentg.chat.Dialog> needs { std.sys.Clock } {
+    let out: Vec<opentg.chat.Dialog> = []
+    let time = opentg.chat.now()
+    for d in now {
+        let known = false
+        let grew = false
+        for s in start {
+            if s.peer.id == d.peer.id {
+                known = true
+                grew = d.unread() > s.unread()
+            }
+        }
+        if !known { if d.last is .Some(m) { grew = m.num("date") >= began } }
+        if grew && d.needs_reading(false, time) && out.len() < WAIT_MESSAGES { out.push(d.clone()) }
+    }
+    out
+}
+
+priv fn any_fresh(start: [opentg.chat.Dialog], began: i64) -> bool needs { opentg.tg.Tg, std.sys.Clock } fails { opentg.Failed } {
+    !fresh(start, began, recent()?).is_empty()
+}
+
+priv fn wait_any(a: std.json.Value) -> str needs { opentg.tg.Tg, std.sys.Clock } fails { opentg.Failed } {
+    if given(a, "after_id") { fail failed("after_id needs chat_id.") }
+    let seconds: i64 = if given(a, "timeout") { int(a, "timeout") } else { 60 }
+    let began = opentg.chat.now()
+    let start = recent()?
+    until_new(0, seconds, RECHECK) { try any_fresh(start, began) }?
+    let lines: Vec<str> = []
+    for d in fresh(start, began, recent()?) { lines.push(d.row()) }
+    if lines.is_empty() { return "No new message in $seconds s." }
+    "${opentg.text.UNTRUSTED}$CHATS_HEAD\n${std.text.join(lines, "\n")}"
+}
+
+// ---- voice
+
+priv fn transcribe(a: std.json.Value) -> str needs { opentg.tg.Tg, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Process } fails { opentg.Failed } {
+    let (chat, id) = (int(a, "chat_id"), int(a, "message_id"))
+    readable(chat)?
+    let command = opentg.tg.Tg.settings().transcribe
+    if command.is_empty() {
+        fail failed("No speech-to-text command: set \"transcribe\" in the opentg config to one that takes an audio file and prints its text.")
+    }
+    let words = opentg.text.shell_words(command)?
+    if words.is_empty() { fail failed("The \"transcribe\" command in the opentg config is empty.") }
+    let file = opentg.files.locate(chat, id)?
+    if file.kind != "voice" && file.kind != "audio" && file.kind != "video" { fail failed("Message #$id holds a ${file.kind}, not audio or video.") }
+    words.push(opentg.files.save(chat, id, file)?)
+    let cmd = std.sys.command(words[0])
+    for i in 1..words.len() { cmd.args.push(words[i].clone()) }
+    cmd.timeout_ns = TRANSCRIBE_SECONDS.to_u64() * SECOND
+    let out = try { std.sys.Process.run_status(cmd)? } catch { std.sys.IoError { kind, .. } => fail failed("$command did not start: ${opentg.files.reason(kind)}.") }
+    if out.timed_out { fail failed("$command took over $TRANSCRIBE_SECONDS s and was stopped.") }
+    if !(out.status is .Code(0)) { fail failed("$command failed: ${opentg.text.trim(out.stderr)}") }
+    "${opentg.text.UNTRUSTED}${opentg.text.wrap(out.stdout)}"
+}
+
+// ---- writing
+
+priv fn count(n: u64) -> str { if n == 1 { "1 message" } else { "$n messages" } }
+
+priv fn present(chat: i64, ids: [i64], scheduled: bool) -> Vec<opentg.tl.Value> needs { opentg.tg.Tg } fails { opentg.Failed } {
+    let out: Vec<opentg.tl.Value> = []
+    if ids.len == 0 { return out }
+    let found = opentg.requests.by_id(chat, ids, scheduled)?
+    let missing: Vec<i64> = []
+    for i in 0..ids.len { if found[i] is .Some(m) { out.push(m.clone()) } else { missing.push(ids[i]) } }
+    if !missing.is_empty() {
+        let what = if scheduled { "scheduled message" } else { "message" }
+        fail failed("No $what ${list_ids(missing)} in chat $chat. Nothing was done.")
+    }
+    out
+}
+
+/// Whatever reaches the socket without an agent's approval prompt still meets the user's policy, leaves a trace and
+/// hits the hourly ceiling, counted in messages.
+priv fn write(t: opentg.tools.Tool, a: std.json.Value, mcp: bool) -> str needs { opentg.tg.Tg, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { opentg.Failed } {
+    let set = opentg.tg.Tg.settings().writes
+    let policy = set.clone()
+    // An MCP client may stop asking without the user knowing: its writes meet the window.
+    if policy == "agent" && mcp { policy = "dialog" }
+    // Refusals before the ceiling stay out of the log: an agent looping on them would grow it without end.
+    if policy == "readonly" { fail failed("opentg is set to read only: nothing was done.") }
+    if policy == "draft" && t.name != "telegram_draft" { fail failed("opentg is set to drafts only: leave the text with `draft` and the user sends it.") }
+    let chat = int(a, "chat_id")
+    readable(chat)?
+    if given(a, "from_chat_id") { readable(int(a, "from_chat_id"))? }
+    let paths = texts(a, "files")
+    // What can be refused is refused before anyone is asked.
+    if t.name == "telegram_send" && text(a, "text").is_empty() && paths.is_empty() { fail failed("Nothing to send: give text or files.") }
+    if !text(a, "schedule").is_empty() { let _ = opentg.text.scheduled(text(a, "schedule"))? }
+    let messages = std.num.max(1, std.num.max(paths.len(), ints(a, "message_ids").len()))
+    // Taken before anything else, so that calls running side by side cannot together pass the ceiling.
+    let slot = opentg.tg.Tg.reserve(messages)?
+    let denied = false
+    let done = try attempt(t, a, policy, messages, mut denied)
+    match move done {
+        .Ok(result) => {
+            // The log is best effort: a write that went out must not look failed, or the caller sends it twice.
+            if (try record(t.name, chat, messages, "sent", result)).is_err() { result.push(" (It could not be written in the log.)") }
+            result
+        }
+        .Err(e) => {
+            opentg.tg.Tg.release(slot)
+            let _ = try record(t.name, chat, messages, if denied { "denied" } else { "failed" }, e.message)
+            // The advice to leave it to the agent's own prompt is no help where that is already so.
+            if mcp && set == "agent" && e.message.starts_with("This machine has no screen") {
+                fail failed("This machine has no screen to show the approval window on, and a write through MCP always needs it: nothing was done. The `opentg` command can write from here.")
+            }
+            fail e
+        }
+    }
+}
+
+priv fn record(tool: str, chat: i64, messages: u64, status: str, detail: str) needs { opentg.tg.Tg, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+    let at = std.time.format_rfc3339(std.sys.Clock.wall())
+    let row = "{\"at\":\"$at\",\"tool\":\"$tool\",\"chat_id\":$chat,\"messages\":$messages,\"status\":\"$status\",\"detail\":${opentg.text.quote(detail)}}\n"
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(opentg.tg.Tg.settings().log), .Append, 384)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, row)?
+}
+
+priv fn attempt(t: opentg.tools.Tool, a: std.json.Value, policy: str, messages: u64, mut denied: bool) -> str needs { opentg.tg.Tg, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { opentg.Failed } {
+    let chat = int(a, "chat_id")
+    // The approval prompt shows chat_name: it must be the real name behind chat_id.
+    let name = label_of(chat)?
+    if !opentg.text.same(name, text(a, "chat_name")) {
+        fail failed("Chat $chat is ${opentg.text.quote(name)}, not ${opentg.text.quote(text(a, "chat_name"))}. Nothing was done.")
+    }
+    // A write must not reach a message outside the chat it names: Telegram would delete or edit whichever chat holds it.
+    let ids = ints(a, "message_ids")
+    if given(a, "message_id") { ids.push(int(a, "message_id")) }
+    let from = if given(a, "from_chat_id") { int(a, "from_chat_id") } else { chat }
+    let touched = present(from, ids, t.name == "telegram_unschedule")?
+    let answered: Vec<opentg.tl.Value> = if int(a, "reply_to") != 0 { present(chat, [int(a, "reply_to")], false)? } else { [] }
+    let files: Vec<opentg.files.Pinned> = []
+    for path in texts(a, "files") { files.push(opentg.files.pin(path)?) }
+    // A draft that replaces the user's own unsent text asks too: that text would be lost.
+    if policy == "dialog" && (!t.unprompted || on(a, "replace")) {
+        if !opentg.tg.Tg.ask(describe(t.name, a, files, touched, answered)?)? {
+            denied = true
+            fail failed("The user did not approve it: nothing was done.")
+        }
+    }
+    let _ = try record(t.name, chat, messages, "attempt", policy)
+    act(t.name, a, name, files)?
+}
+
+priv fn bubble(m: opentg.tl.Value) -> opentg.approval.Bubble needs { opentg.tg.Tg, std.sys.Clock } {
+    let out = m.has("out")
+    opentg.approval.Bubble { out, from: if out { "You" } else { opentg.chat.sender(m) }, text: opentg.chat.content(m), at: opentg.text.when(m.num("date")) }
+}
+
+priv fn bubbles(all: [opentg.tl.Value]) -> Vec<opentg.approval.Bubble> needs { opentg.tg.Tg, std.sys.Clock } {
+    let out: Vec<opentg.approval.Bubble> = []
+    for m in all { out.push(bubble(m)) }
+    out
+}
+
+/// What the approval window shows for a write: the words for it and the messages it touches.
+priv fn describe(tool: str, a: std.json.Value, files: [opentg.files.Pinned], touched: [opentg.tl.Value], answered: [opentg.tl.Value]) -> opentg.approval.Approval needs { opentg.tg.Tg, std.sys.Clock } fails { opentg.Failed } {
+    let chat = int(a, "chat_id")
+    let peer = opentg.requests.peer(chat)?
+    let who = opentg.chat.name_of(peer)
+    let layout = opentg.tg.Tg.settings().window
+    let emoji = text(a, "emoji")
+    let edits = tool == "telegram_edit"
+    let when: str = if text(a, "schedule").is_empty() { "" } else { opentg.text.when(opentg.text.scheduled(text(a, "schedule"))?) }
+    let acted = count(touched.len)
+    let (title, action): (str, str) = match tool {
+        "telegram_send" => if when.is_empty() { ("Send to $who?", "Send") } else { ("Schedule for $who?", "Schedule") }
+        "telegram_edit" => ("Edit your message in $who?", "Save")
+        "telegram_delete" => ("Delete $acted in $who?", "Delete")
+        "telegram_unschedule" => ("Cancel $acted scheduled in $who?", "Cancel them")
+        "telegram_forward" => ("Forward $acted to $who?", "Forward")
+        "telegram_react" => if emoji.is_empty() { ("Remove your reaction in $who?", "Remove") } else { ("React $emoji in $who?", "React") }
+        "telegram_mark_read" => ("Mark $who as read?", "Mark as read")
+        _ => ("${opentg.tools.command_of(tool)} in $who?", "Approve")
+    }
+    let before = bubbles(answered)
+    if edits { before.append_move(bubbles(touched)) }
+    let nothing = touched.len == 0 && answered.len == 0
+    if layout == "chat" && nothing && (tool == "telegram_send" || tool == "telegram_mark_read") {
+        let last = opentg.requests.history(chat, opentg.requests.Page { limit: 2 })?
+        last.reverse()
+        before = bubbles(last)
+    }
+
+    let notes: Vec<opentg.approval.Note> = []
+    if tool == "telegram_forward" {
+        let from = int(a, "from_chat_id")
+        notes.push(note("info", "From ${label_of(from)?} (id $from)"))
+    }
+    if int(a, "reply_to") != 0 { notes.push(note("info", "A reply to the message above")) }
+    if edits { notes.push(note("info", "Replaces the text above")) }
+    if !when.is_empty() { notes.push(note("clock", "Goes out ${when.replace(" ", " at ")}, your local time")) }
+    if on(a, "markdown") { notes.push(note("info", "Sent as Markdown: a link can show other words than where it goes")) }
+    if on(a, "silent") { notes.push(note("mute", "Silent: it arrives without a sound")) }
+    if on(a, "uncompressed") { notes.push(note("info", "Images and videos go as files, uncompressed")) }
+    let topic = int(a, "topic_id")
+    if topic != 0 {
+        let .Some(found) = opentg.requests.topic(chat, topic)? else { fail failed("No topic $topic in $who. Nothing was done.") }
+        notes.push(note("info", "In topic ${opentg.text.quote(opentg.text.plain(found.raw.str("title")))} ($topic)"))
+    }
+    if tool == "telegram_delete" { notes.push(note("trash", "Removed for everyone in the chat. It can't be undone.")) }
+    if tool == "telegram_unschedule" { notes.push(note("trash", "They will not be sent.")) }
+    if tool == "telegram_mark_read" { notes.push(note("info", "Whoever wrote sees that you read it")) }
+
+    let detail: Vec<str> = []
+    if !peer.username.is_empty() { detail.push("@${peer.username}") }
+    detail.push(if peer.kind == "user" { "private chat" } else { peer.kind.clone() })
+    detail.push("id $chat")
+    let shown: Vec<str> = []
+    for f in files { shown.push("${f.path}, ${opentg.text.size(f.bytes.len())}") }
+    opentg.approval.Approval {
+        layout, title, action, danger: tool == "telegram_delete" || tool == "telegram_unschedule", chat_name: who, chat_detail: std.text.join(detail, " · "),
+        before, subject: if edits { [] } else { bubbles(touched) }, text: text(a, "text"), files: shown, notes,
+    }
+}
+
+priv fn note(icon: str, text: str) -> opentg.approval.Note { opentg.approval.Note { icon: icon.clone(), text: text.clone() } }
+
+/// Does the write, which every check has passed.
+priv fn act(tool: str, a: std.json.Value, chat: str, files: Vec<opentg.files.Pinned>) -> str needs { opentg.tg.Tg, std.sys.Clock, std.sys.Random } fails { opentg.Failed } {
+    let to = int(a, "chat_id")
+    let id = int(a, "message_id")
+    let ids = ints(a, "message_ids")
+    let words = text(a, "text")
+    match tool {
+        "telegram_send" => {
+            let topic = int(a, "topic_id")
+            let at: i64 = if text(a, "schedule").is_empty() { 0 } else { opentg.text.scheduled(text(a, "schedule"))? }
+            let d = opentg.requests.Delivery { chat: to, reply: int(a, "reply_to"), topic, silent: on(a, "silent"), schedule: at }
+            let body = opentg.requests.body(words, on(a, "markdown"))
+            let sent = list_ids(if files.is_empty() { opentg.requests.send_text(d, body)? } else { opentg.requests.send_files(d, body, files, on(a, "uncompressed"))? })
+            let where_ = if topic != 0 { "$chat, topic $topic" } else { chat.clone() }
+            if at != 0 { "Scheduled $sent to $where_ for ${opentg.text.when(at)}." } else { "Sent $sent to $where_." }
+        }
+        "telegram_draft" => {
+            if opentg.requests.dialog(to)? is .Some(d) {
+                if d.raw.at("draft") is .Some(old) {
+                    if !old.str("message").is_empty() && !on(a, "replace") { fail failed("$chat already holds a draft the user wrote. Pass replace to overwrite it.") }
+                }
+            }
+            opentg.requests.save_draft(to, words, int(a, "reply_to"))?
+            if words.is_empty() { "Draft cleared in $chat." } else { "Draft left in $chat: the user sends it from Telegram." }
+        }
+        "telegram_edit" => {
+            opentg.requests.edit(to, id, opentg.requests.body(words, on(a, "markdown")))?
+            "Edited #$id in $chat."
+        }
+        "telegram_delete" => {
+            opentg.requests.delete(to, ids)?
+            "Deleted ${list_ids(ids)} in $chat."
+        }
+        "telegram_unschedule" => {
+            opentg.requests.unschedule(to, ids)?
+            "Cancelled ${list_ids(ids)} in $chat: they will not be sent."
+        }
+        "telegram_forward" => "Forwarded as ${list_ids(opentg.requests.forward(int(a, "from_chat_id"), to, ids)?)} to $chat."
+        "telegram_react" => {
+            let emoji = text(a, "emoji")
+            opentg.requests.react(to, id, emoji)?
+            if emoji.is_empty() { "Removed the reaction from #$id in $chat." } else { "Reacted $emoji to #$id in $chat." }
+        }
+        "telegram_mark_read" => {
+            opentg.requests.mark_read(to)?
+            "Marked $chat as read."
+        }
+        _ => fail failed("Unknown tool $tool")
+    }
+}

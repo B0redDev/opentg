@@ -1,0 +1,263 @@
+namespace opentg.store
+
+/// What a Telegram login needs, and the write policy, which travels with the session it guards. "" or 0 is absent.
+pub struct Secrets {
+    api_id: i64 = 0,
+    api_hash: str = "",
+    session: str = "",
+    writes: str = "",
+}
+
+pub struct Store {
+    kind: opentg.config.StoreConfig,
+    /// `op` or `secret-tool`, looked up once: a later call, with another PATH, must not run another program
+    /// with the session.
+    program: str,
+}
+
+const KEYCHAIN: [str; 4] = ["service", "opentg", "account", "telegram"]
+
+pub fn open(kind: opentg.config.StoreConfig) -> Store needs { std.sys.Env, std.sys.Fs } {
+    let program = match kind {
+        .OnePassword { .. } => std.sys.which("op", .BinaryOnly) ?? "",
+        .Keychain => std.sys.which("secret-tool", .BinaryOnly) ?? "",
+        .File => "",
+    }
+    Store { kind: kind.clone(), program }
+}
+
+/// Where the secrets are, in words a person recognises.
+pub fn Store.where_(s: Store) -> str needs { std.sys.Env } {
+    match s.kind {
+        .Keychain => "the system keychain (service \"opentg\")",
+        .File => "the file ${secrets_file()}",
+        .OnePassword { vault, item, account: _ } => "1Password, item \"$item\" in the vault $vault",
+    }
+}
+
+pub fn Store.read(s: Store) -> Secrets needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { opentg.Failed } {
+    match s.kind {
+        .File => {
+            let path = secrets_file()
+            if !(std.sys.Fs.exists(path) ?? false) { return Secrets {} }
+            let json = try { std.sys.Fs.read_text(path)? } catch {
+                std.sys.IoError { path: at, kind } => fail opentg.Failed { message: "$at: ${std.sys.IoKind.message(kind)}" },
+                std.Malformed { .. } => fail opentg.Failed { message: "$path is not text." },
+            }
+            parse(json, path)?
+        },
+        .Keychain => parse(lookup(s.program)?, "the keychain entry")?,
+        .OnePassword { account, vault, item } => read_item(s.program, account, vault, item)?,
+    }
+}
+
+pub fn Store.save(s: Store, secrets: Secrets) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { opentg.Failed } {
+    match s.kind {
+        .File => opentg.paths.write_private(secrets_file(), encode(secrets))?,
+        .Keychain => {
+            let args: Vec<str> = ["store", "--label=opentg"]
+            for a in KEYCHAIN {
+                args.push(a.clone())
+            }
+            // The value goes on stdin: an argument is there for every process to read.
+            let done = opentg.util.run(installed(s.program)?, args, .Some(encode(secrets)))?
+            if !succeeded(done.status) { fail opentg.Failed { message: "secret-tool store: ${done.stderr.trim()}" } }
+        },
+        .OnePassword { account, vault, item } => save_item(s.program, account, vault, item, secrets)?,
+    }
+}
+
+/// Clears the login and the policy from a store that is left for another: a config pointing back at it would
+/// otherwise bring the old session back, with the old, looser policy. The api_id and api_hash stay.
+pub fn Store.forget(s: Store) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { opentg.Failed } {
+    let old = s.read()?
+    if old.session != "" || old.writes != "" {
+        s.save(Secrets { api_id: old.api_id, api_hash: old.api_hash.clone() })?
+    }
+}
+
+/// Whether the keychain can be used: `secret-tool` is there and a D-Bus session answers it.
+pub fn keychain_works() -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if std.sys.which("secret-tool", .BinaryOnly).is_none() { return false }
+    let probe = try opentg.util.run("secret-tool", ["lookup", "service", "opentg", "account", "probe"], .None)
+    // Not finding it is exit 1 and nothing said; no session bus is a message.
+    if probe is .Ok(done) { succeeded(done.status) || done.stderr.trim() == "" } else { false }
+}
+
+fn succeeded(status: std.sys.Exit) -> bool {
+    status is .Code { code } && code == 0
+}
+
+fn secrets_file() -> str needs { std.sys.Env } {
+    std.path.join(opentg.paths.home(), "secrets.json")
+}
+
+fn installed(secret_tool: str) -> str fails { opentg.Failed } {
+    if secret_tool == "" { fail opentg.Failed { message: "The keychain needs `secret-tool` (libsecret-tools), which is not installed." } }
+    secret_tool.clone()
+}
+
+fn lookup(secret_tool: str) -> str needs { std.sys.Process } fails { opentg.Failed } {
+    let args: Vec<str> = ["lookup"]
+    for a in KEYCHAIN {
+        args.push(a.clone())
+    }
+    let done = opentg.util.run(installed(secret_tool)?, args, .None)?
+    if succeeded(done.status) { return done.stdout.clone() }
+    if done.stderr.trim() != "" { fail opentg.Failed { message: "secret-tool lookup: ${done.stderr.trim()}" } }
+    ""
+}
+
+fn policy(value: str) -> str {
+    if value == "dialog" || value == "agent" || value == "draft" || value == "readonly" { value.clone() } else { "" }
+}
+
+fn parse(json: str, what: str) -> Secrets fails { opentg.Failed } {
+    if json == "" { return Secrets {} }
+    let wrong = opentg.Failed { message: "$what does not hold the secrets of opentg." }
+    let v = try { std.json.Value.parse(json)? } catch { _ => fail wrong }
+    if !v.is_object() { fail wrong }
+    let out = Secrets {}
+    if v.get_view("apiId") is .Some(id) {
+        let .Some(n) = id.as_i64() else { fail wrong }
+        out.api_id = n
+    }
+    if v.get_view("apiHash") is .Some(hash) {
+        let .Some(h) = hash.as_str_view() else { fail wrong }
+        out.api_hash = h.to_owned()
+    }
+    if v.get_view("session") is .Some(session) {
+        let .Some(t) = session.as_str_view() else { fail wrong }
+        out.session = t.to_owned()
+    }
+    out.writes = policy(opentg.util.str_of(v, "writes") ?? "")
+    out
+}
+
+/// The same keys as the TypeScript, so either version reads what the other saved.
+fn encode(s: Secrets) -> str {
+    let out = std.json.object()
+    out.push("apiId", std.json.Value.from_i64(s.api_id))
+    out.push("apiHash", .Str(s.api_hash.clone()))
+    out.push("session", .Str(s.session.clone()))
+    if s.writes != "" { out.push("writes", .Str(s.writes.clone())) }
+    out.finish().encode()
+}
+
+fn op(bin: str, account: Option<str>, vault: str, move args: Vec<str>, input: Option<str>) -> str needs { std.sys.Process } fails { opentg.Failed } {
+    if bin == "" { fail opentg.Failed { message: "The 1Password command line tool (op) is not installed." } }
+    let what = "${args[0]} ${args[1]}"
+    if account is .Some(a) {
+        args.push("--account")
+        args.push(a.clone())
+    }
+    args.push("--vault")
+    args.push(vault.clone())
+    let done = opentg.util.run(bin, args, input)?
+    if !succeeded(done.status) { fail opentg.Failed { message: "op $what: ${done.stderr.trim()}" } }
+    done.stdout.clone()
+}
+
+/// The item as `op` describes it, or `.None` when there is none yet.
+fn get_item(bin: str, account: Option<str>, vault: str, item: str) -> Option<std.json.Value> needs { std.sys.Process } fails { opentg.Failed } {
+    let out = try {
+        op(bin, account, vault, ["item", "get", item.clone(), "--format", "json", "--reveal"], .None)?
+    } catch {
+        opentg.Failed { message } if message.contains("isn't an item") => return .None,
+        e => fail e,
+    }
+    let wrong = opentg.Failed { message: "op item get: not the item opentg expects." }
+    let v = try { std.json.Value.parse(out)? } catch { _ => fail wrong }
+    if opentg.util.str_of(v, "id").is_none() { fail wrong }
+    let .Some(fields) = v.get_view("fields") else { fail wrong }
+    let .List { items } = fields else { fail wrong }
+    for i in 0..items.len() {
+        let f = items.get(i)
+        if opentg.util.str_of(f, "id").is_none() || opentg.util.str_of(f, "label").is_none() || opentg.util.str_of(f, "type").is_none() {
+            fail wrong
+        }
+    }
+    .Some(move v)
+}
+
+fn read_item(bin: str, account: Option<str>, vault: str, item: str) -> Secrets needs { std.sys.Process } fails { opentg.Failed } {
+    let .Some(v) = get_item(bin, account, vault, item)? else { return Secrets {} }
+    let id = field(v, "api_id")
+    Secrets {
+        api_id: std.num.parse_i64(id) ?? 0,
+        api_hash: field(v, "api_hash"),
+        session: field(v, "session"),
+        writes: policy(field(v, "writes")),
+    }
+}
+
+fn field(item: std.json.Value, label: str) -> str {
+    if item.get_view("fields") is .Some(fields) && fields is .List { items } {
+        for i in 0..items.len() {
+            if (opentg.util.str_of(items.get(i), "label") ?? "") == label {
+                return opentg.util.str_of(items.get(i), "value") ?? ""
+            }
+        }
+    }
+    ""
+}
+
+fn new_field(label: str, kind: str, value: str) -> std.json.Value {
+    let f = std.json.object()
+    f.push("id", .Str(label.clone()))
+    f.push("label", .Str(label.clone()))
+    f.push("type", .Str(kind.clone()))
+    f.push("value", .Str(value.clone()))
+    f.finish()
+}
+
+fn save_item(bin: str, account: Option<str>, vault: str, item: str, secrets: Secrets) needs { std.sys.Process } fails { opentg.Failed } {
+    let ours: Vec<std.json.Value> = [
+        new_field("api_id", "CONCEALED", "${secrets.api_id}"),
+        new_field("api_hash", "CONCEALED", secrets.api_hash),
+        new_field("session", "CONCEALED", secrets.session),
+    ]
+    if secrets.writes != "" { ours.push(new_field("writes", "STRING", secrets.writes)) }
+    let .Some(existing) = get_item(bin, account, vault, item)? else {
+        let notes = std.json.object()
+        notes.push("id", .Str("notesPlain"))
+        notes.push("label", .Str("notesPlain"))
+        notes.push("type", .Str("STRING"))
+        notes.push("purpose", .Str("NOTES"))
+        notes.push("value", .Str("Telegram user session of opentg. Revoke it in Telegram, Settings, Devices."))
+        let fields: Vec<std.json.Value> = [notes.finish()]
+        for f in ours {
+            fields.push(f.clone())
+        }
+        let template = std.json.object()
+        template.push("title", .Str(item.clone()))
+        template.push("category", .Str("SECURE_NOTE"))
+        template.push("fields", opentg.util.list(fields))
+        let _ = op(bin, account, vault, ["item", "create", "-"], .Some(template.finish().encode()))?
+        return
+    }
+    let fields: Vec<std.json.Value> = []
+    if existing.get_view("fields") is .Some(old) && old is .List { items } {
+        for i in 0..items.len() {
+            // The other stores keep exactly what is saved: a policy that is no longer set must not linger.
+            if secrets.writes == "" && (opentg.util.str_of(items.get(i), "label") ?? "") == "writes" { continue }
+            fields.push(items.get(i).clone())
+        }
+    }
+    for f in ours {
+        let label = opentg.util.str_of(f, "label") ?? ""
+        let found = false
+        for i in 0..fields.len() {
+            if (opentg.util.str_of(fields[i], "label") ?? "") == label {
+                let typed = opentg.util.with_member(fields[i], "type", .Str(opentg.util.str_of(f, "type") ?? ""))
+                fields[i] = opentg.util.with_member(typed, "value", .Str(opentg.util.str_of(f, "value") ?? ""))
+                found = true
+                break
+            }
+        }
+        if !found { fields.push(f.clone()) }
+    }
+    let edited = opentg.util.with_member(existing, "fields", opentg.util.list(fields))
+    let id = opentg.util.str_of(existing, "id") ?? ""
+    let _ = op(bin, account, vault, ["item", "edit", move id], .Some(edited.encode()))?
+}

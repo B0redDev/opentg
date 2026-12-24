@@ -1,0 +1,142 @@
+namespace opentg.writes
+
+struct Entry {
+    /// Nanoseconds since 1970.
+    at: i64,
+    tool: str,
+    chat: str = "",
+    messages: str = "",
+    status: str,
+    detail: str,
+}
+
+const HELP: str = "opentg writes: what was written as you, newest last.\n\nUsage: opentg writes [flags]\n\n  --since <YYYY-MM-DD>  only from that local day on\n  --status <status>  only attempt, sent, denied, failed\n  --chat-id <integer>  only that chat\n  --limit <integer>  the newest N writes, 1 to 1000; default 50"
+
+fn number(v: std.json.Value, key: str) -> Option<str> {
+    if v.get_view(key) is .Some(n) && n.is_number() { .Some(n.encode()) } else { .None }
+}
+
+/// A line of the log; `.None` when it is not a write.
+fn entry(line: str) -> Option<Entry> {
+    let parsed = try std.json.Value.parse(line)
+    let .Ok(v) = parsed else { return .None }
+    let .Some(at_text) = opentg.util.str_of(v, "at") else { return .None }
+    let time = try std.time.parse_rfc3339(at_text)
+    let .Ok(at) = time else { return .None }
+    let .Some(tool) = opentg.util.str_of(v, "tool") else { return .None }
+    let status = opentg.util.str_of(v, "status")
+    let detail = opentg.util.str_of(v, "detail")
+    let chat = number(v, "chat_id")
+    let messages = number(v, "messages")
+    if status is .Some(s) && detail is .Some(d) && chat is .Some(c) && messages is .Some(m) && known_status(s) {
+        return .Some(Entry { at: at.ns, tool, chat: c.clone(), messages: m.clone(), status: s.clone(), detail: d.clone() })
+    }
+    // Before v0.3.2 a line held only what the write returned.
+    let .Some(result) = opentg.util.str_of(v, "result") else { return .None }
+    .Some(Entry { at: at.ns, tool, status: "sent", detail: result })
+}
+
+fn known_status(s: str) -> bool {
+    s == "attempt" || s == "sent" || s == "denied" || s == "failed"
+}
+
+fn digits(s: str) -> bool {
+    if s == "" { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < '0' || c > '9' { return false }
+    }
+    true
+}
+
+/// The log of what was written as the user, oldest first: what was tried, sent, denied or failed.
+pub fn writes(argv: [str]) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { opentg.Failed } {
+    // A negative id (a group's) after --chat-id would be taken for another flag.
+    let joined: Vec<str> = []
+    for arg in argv {
+        if !joined.is_empty() && joined[joined.len() - 1] == "--chat-id" && arg.len() > 1 && arg.byte(0) == '-' && digits(arg[1..]) {
+            let at = joined.len() - 1
+            joined[at].push("=")
+            joined[at].push(arg)
+        } else {
+            joined.push(arg.clone())
+        }
+    }
+    let got = opentg.args.split(
+        [
+            opentg.args.Opt { name: "since" },
+            opentg.args.Opt { name: "status" },
+            opentg.args.Opt { name: "chat-id" },
+            opentg.args.Opt { name: "limit" },
+            opentg.args.Opt { name: "help", valued: false, short: 'h' },
+        ],
+        joined,
+    )?
+    if opentg.args.last(got, "help").is_some() { return HELP }
+    let from: i64 = 0
+    let since = opentg.args.last(got, "since")
+    if since is .Some(day) {
+        let wrong = opentg.Failed { message: "--since takes a day like 2026-12-24" }
+        if day.len() != 10 || !digits(day[0..day.floor_char_boundary(4)]) { fail wrong }
+        let start = try { opentg.text.day(day, 0)? } catch { _ => fail wrong }
+        // Reading it back catches a date that rolls over, as the 31st of February does.
+        let back = opentg.text.when(start)
+        if back.len() < 10 || back[0..10] != day { fail wrong }
+        from = start * 1_000_000_000
+    }
+    let status = opentg.args.last(got, "status")
+    if status is .Some(s) && !known_status(s) {
+        fail opentg.Failed { message: "--status takes attempt, sent, denied, failed, not \"$s\"." }
+    }
+    let chat = opentg.args.last(got, "chat-id")
+    let chat_wanted: str = ""
+    if chat is .Some(raw) {
+        let wrong = opentg.Failed { message: "--chat-id takes a whole number, not \"$raw\"." }
+        let body = if raw.starts_with("-") { raw[1..] } else { raw[0..] }
+        if !digits(body) { fail wrong }
+        let n = try { std.num.parse_i64(raw)? } catch { _ => fail wrong }
+        if n > 9007199254740991 || n < -9007199254740991 { fail wrong }
+        chat_wanted = "$n"
+    }
+    let raw_limit = opentg.args.last(got, "limit") ?? "50"
+    let limit: u64 = if digits(raw_limit) { std.num.parse_u64(raw_limit) ?? 0 } else { 0 }
+    if limit < 1 || limit > 1000 {
+        fail opentg.Failed { message: "--limit takes a whole number from 1 to 1000, not \"$raw_limit\"." }
+    }
+
+    let path = opentg.paths.writes()
+    if !(std.sys.Fs.exists(path) ?? false) { return "Nothing has been written yet." }
+    let text = try { std.text.from_utf8_lossy(std.sys.Fs.read(path)?) } catch {
+        std.sys.IoError { path: at, kind } => fail opentg.Failed { message: "$at: ${std.sys.IoKind.message(kind)}" },
+    }
+    let rows: Vec<Entry> = []
+    for line in text.split("\n") {
+        if entry(line) is .Some(e) {
+            let wanted = e.at >= from
+                && (status.is_none() || (status ?? "") == e.status)
+                && (chat.is_none() || chat_wanted == e.chat)
+            if wanted { rows.push(e.clone()) }
+        }
+    }
+    rows.sort_by { a, b => a.at.cmp(b.at) }
+    if rows.is_empty() { return "No writes match." }
+    let out = "${opentg.text.UNTRUSTED}at\tstatus\tcommand\tchat\tmessages\tdetail"
+    let first: u64 = if rows.len() > limit { rows.len() - limit } else { 0 }
+    for i in first..rows.len() {
+        let at = opentg.text.when(rows[i].at / 1_000_000_000)
+        out.push("\n")
+        out.push(opentg.text.plain(at))
+        let cells: [str; 5] = [
+            rows[i].status.clone(),
+            opentg.tools.command_of(rows[i].tool),
+            rows[i].chat.clone(),
+            rows[i].messages.clone(),
+            rows[i].detail.clone(),
+        ]
+        for cell in cells {
+            out.push("\t")
+            out.push(opentg.text.plain(cell))
+        }
+    }
+    out
+}

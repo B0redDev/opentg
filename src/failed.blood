@@ -1,0 +1,11 @@
+namespace opentg
+
+pub const VERSION: str = "0.8.0-blood.1"
+
+/// An error with a message for the user.
+pub struct Failed { message: str }
+
+/// A file, process or socket failure as the user reads it.
+pub fn Failed.io(e: std.sys.IoError) -> Failed {
+    Failed { message: "${e.path}: ${std.sys.IoKind.message(e.kind)}" }
+}

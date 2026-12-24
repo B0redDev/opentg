@@ -17,25 +17,15 @@ opentg send --chat-id 5550123 --chat-name "Mario Rossi (@mariorossi)" --text "Se
 
 ## Install
 
-macOS, Linux and Windows.
+This branch is opentg rewritten in [Blood](https://github.com/anomalyco/blood). It runs on Linux (x86-64); macOS and Windows are still served by the releases made from `main`. To build it, with Blood 0.0.21 and
+Clang 16 or later:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/B0redDev/opentg/main/install.sh | sh
+blood build -o opentg
+install -m 755 opentg ~/.local/bin/opentg
 ```
 
-or with Homebrew (recent versions ask you to trust a tap that is not theirs):
-
-```sh
-brew tap b0reddev/opentg https://github.com/B0redDev/opentg
-brew trust b0reddev/opentg
-brew install opentg
-```
-
-On Windows, in PowerShell:
-
-```powershell
-irm https://raw.githubusercontent.com/B0redDev/opentg/main/install.ps1 | iex
-```
+> Its Telegram protocol (MTProto) and the cryptography under it are its own and have had no security audit.
 
 Then run the setup, in a terminal:
 
@@ -137,7 +127,7 @@ them yourself with `--agents omp,claude,codex,claude-desktop,cursor` or `--agent
 
 Whoever has the session can act as you, so it never sits in a plain config file unless you ask for that:
 
-- `keychain`: the system keychain (macOS Keychain, libsecret on Linux, Credential Manager on Windows);
+- `keychain`: the system keychain, through the `secret-tool` command (libsecret);
 - `1password`: an item in a vault, through the `op` command (`--vault`, `--item`, `--account`);
 - `file`: a file only you can read, for machines with neither.
 
@@ -154,14 +144,17 @@ Downloads go to `~/Downloads/opentg`, up to 1 GB a file.
 ## Development
 
 ```sh
-bun install
-bun run check
-bun test
-bun src/cli.ts doctor
+blood check && blood lint
+blood test
+blood build -o opentg
 ```
 
-Built with [mtcute](https://mtcute.dev) on [Bun](https://bun.sh). `OPENTG_HOME` moves the config and the daemon's
-state, which is how the tests stay away from yours.
+`OPENTG_HOME` moves the config and the daemon's state. `tools/` holds what generates the tables, the assets and the
+expected values of the tests; most of it reads the schema and the code of [mtcute](https://mtcute.dev) (`bun install`,
+then `bun tools/<name> .`). After changing `agent/` or `src/approve.html.txt`, run `bun tools/assets.ts`.
+
+`bun tools/server.mjs . /tmp/opentg-try` is a small Telegram on this machine: it prepares that folder, and
+`OPENTG_HOME=/tmp/opentg-try ./opentg chats` talks to it, with no account.
 
 ## License
 

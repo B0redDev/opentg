@@ -1,0 +1,83 @@
+// What a file is, from its first bytes: the rules of mtcute, which decide whether Telegram shows a photo, a video or a file.
+namespace opentg.mime
+
+/// First bytes in hex, then the type.
+const MAGIC: str = r"424d image/bmp
+4d5a application/x-msdownload
+1f9d application/x-compress
+1fa0 application/x-compress
+1f8b application/gzip
+425a68 application/x-bzip2
+494433 audio/mpeg
+fffb audio/mpeg
+fff3 audio/mpeg
+fff2 audio/mpeg
+504b0304 application/zip
+38425053 image/vnd.adobe.photoshop
+7f454c46 application/x-elf
+feedfacf application/x-mach-binary
+28b52ffd application/zstd
+664c6143 audio/x-flac
+ffd8ffdb image/jpeg
+ffd8ffe0 image/jpeg
+ffd8ffee image/jpeg
+ffd8ffe1 image/jpeg
+255044462d application/pdf
+474946383761 image/gif
+474946383961 image/gif
+377abcaf271c application/x-7z-compressed
+89504e470d0a1a0a image/png
+526172211a0700 application/x-rar-compressed
+526172211a0701 application/x-rar-compressed"
+
+/// Brands of the ISO media files (`ftyp`).
+const BRANDS: str = r"avif image/avif
+avis image/avif
+mif1 image/heif
+msf1 image/heif-sequence
+heic image/heic
+heix image/heic
+hevc image/heic-sequence
+hevx image/heic-sequence
+qt video/quicktime
+M4V video/x-m4v
+M4VH video/x-m4v
+M4VP video/x-m4v
+M4A audio/x-m4a
+M4B audio/mp4
+F4A audio/mp4
+F4B audio/mp4
+crx image/x-canon-cr3"
+
+priv fn has(d: [u8], at: u64, s: str) -> bool {
+    let b = std.bytes.of_str(s)
+    d.len >= at + b.len() && d[at..at + b.len()] == b.view_of()
+}
+
+pub fn guess(d: [u8]) -> str {
+    if d.len >= 12 {
+        for row in MAGIC.split("\n") {
+            let words = row.split(" ")
+            let magic = opentg.mt.unhex(words[0])
+            if d[0..magic.len()] == magic.view_of() { return words[1].clone() }
+        }
+        if has(d, 0, "OggS") {
+            if has(d, 28, "theora") || has(d, 28, "video") { return "video/ogg" }
+            for codec in ["OpusHead", "FLAC", "Speex  ", "vorbis"] { if d.len > 36 && has(d, 28, codec) { return "audio/ogg" } }
+            return "application/ogg"
+        }
+        if has(d, 4, "ftyp") && d[8] & 96 != 0 {
+            let brand = std.text.from_utf8_lossy(d[8..12]).replace("\0", " ").trim()
+            for row in BRANDS.split("\n") {
+                let words = row.split(" ")
+                if words[0] == brand { return words[1].clone() }
+            }
+            return if brand.starts_with("3g2") { "video/3gpp2" } else if brand.starts_with("3g") { "video/3gpp" } else { "video/mp4" }
+        }
+    }
+    for i in 0..(if d.len < 8 { d.len } else { 8 }) {
+        let b = d[i]
+        if !((b >= 32 && b < 127) || b == 13 || b == 10 || b == 9) { return "application/octet-stream" }
+    }
+    "text/plain"
+}

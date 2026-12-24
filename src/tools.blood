@@ -1,0 +1,416 @@
+namespace opentg.tools
+
+@derive(Copy, Eq)
+pub enum Kind {
+    Str,
+    Int,
+    Bool,
+    Strs,
+    Ints,
+}
+
+pub struct Param {
+    key: str,
+    kind: Kind,
+    required: bool = false,
+    description: str = "",
+    choices: Vec<str> = [],
+    min: Option<i64> = .None,
+    max: Option<i64> = .None,
+    min_items: u64 = 0,
+    /// 0 is none.
+    max_items: u64 = 0,
+    /// "", "date" (YYYY-MM-DD) or "moment" (a day, or a day and a minute).
+    format: str = "",
+}
+
+pub struct Tool {
+    name: str,
+    write: bool = false,
+    /// A write that needs no approval, because it sends nothing.
+    unprompted: bool = false,
+    description: str,
+    params: Vec<Param>,
+}
+
+const SAFE: i64 = 9007199254740991
+const DATE_PATTERN: str = r"^(?:(?:\d\d[2468][048]|\d\d[13579][26]|\d\d0[48]|[02468][048]00|[13579][26]00)-02-29|\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\d|30)|(?:02)-(?:0[1-9]|1\d|2[0-8])))$"
+const MOMENT_PATTERN: str = r"^\d{4}-\d{2}-\d{2}(T\d{2}:\d{2})?$"
+
+fn str_(key: str, description: str) -> Param { Param { key: key.clone(), kind: .Str, description: description.clone() } }
+fn int(key: str, description: str) -> Param { Param { key: key.clone(), kind: .Int, description: description.clone() } }
+fn flag(key: str, description: str) -> Param { Param { key: key.clone(), kind: .Bool, description: description.clone() } }
+
+fn required(move p: Param) -> Param {
+    p.required = true
+    p
+}
+
+fn chat_id() -> Param { int("chat_id", "Chat id, the first column of the chats list") }
+fn message_id() -> Param { required(int("message_id", "")) }
+fn chat_name() -> Param {
+    required(str_("chat_name", "Label of that chat exactly as the chats list prints it; refused when it does not match chat_id"))
+}
+
+// Telegram answers at most 100 per request: more would come back cut, without a word. The chats list pages, so it can take more.
+fn limit(fallback: i64, most: i64) -> Param {
+    Param { key: "limit", kind: .Int, description: "Default $fallback, at most $most", min: .Some(1), max: .Some(most) }
+}
+
+fn markdown() -> Param { flag("markdown", "Parse text as Markdown (**bold**, `code`, [link](url)); default plain") }
+fn date(key: str, description: str) -> Param {
+    Param { key: key.clone(), kind: .Str, description: description.clone(), format: "date" }
+}
+// No more than the hourly ceiling of writes, which counts each message.
+fn message_ids() -> Param {
+    Param { key: "message_ids", kind: .Ints, required: true, description: "Up to 30 message ids", min_items: 1, max_items: 30 }
+}
+fn reply_to() -> Param { int("reply_to", "Message id to reply to") }
+fn topic_id() -> Param { int("topic_id", "Topic of a forum group, from the topics list") }
+
+fn read(name: str, description: str, move params: Vec<Param>) -> Tool {
+    Tool { name: name.clone(), description: description.clone(), params }
+}
+
+fn write(name: str, description: str, move params: Vec<Param>) -> Tool {
+    Tool { name: name.clone(), write: true, description: description.clone(), params }
+}
+
+pub fn all() -> Vec<Tool> {
+    let chats: Vec<Param> = [
+        str_("query", ""),
+        flag("unread", "Only chats with unread messages; muted ones only when they mention the user"),
+        flag("muted", "With unread: muted chats too"),
+        flag("waiting", "Only private chats where the other person wrote last"),
+        Param { key: "kind", kind: .Str, choices: ["user", "bot", "group", "channel"] },
+        limit(30, 200),
+    ]
+    let send: Vec<Param> = [
+        required(chat_id()),
+        chat_name(),
+        str_("text", ""),
+        Param { key: "files", kind: .Strs, description: "Up to 10 absolute paths; several files go as one album", max_items: 10 },
+        flag("uncompressed", "Send images and videos as documents, without compression"),
+        reply_to(),
+        topic_id(),
+        markdown(),
+        flag("silent", "No notification sound"),
+        str_("schedule", "Local date and time to send at, like 2026-12-24T09:00"),
+    ]
+    let draft = write(
+        "telegram_draft",
+        "Leave text as the draft of a chat, unsent: the user reviews and sends it from any Telegram app. Refused when the chat already holds a draft, unless `replace`.",
+        [required(chat_id()), chat_name(), required(str_("text", "")), reply_to(), flag("replace", "")],
+    )
+    draft.unprompted = true
+    [
+        read(
+            "telegram_chats",
+            "List Telegram chats, most recent first: id, label, kind, unread count, last message. `query` finds chats and contacts by name or @username; `unread` and `waiting` show what needs an answer.",
+            move chats,
+        ),
+        read(
+            "telegram_topics",
+            "List the topics of a forum group (the chats list marks it `forum`): id, title, unread count, last message.",
+            [required(chat_id()), str_("query", ""), limit(30, 100)],
+        ),
+        read(
+            "telegram_messages",
+            "Read one chat, oldest first, without marking anything read. Default: the latest 30 messages. `unread` keeps what the user has not read yet, `before_id` pages back, `around_id` shows a message in context.",
+            [
+                required(chat_id()),
+                topic_id(),
+                limit(30, 100),
+                Param {
+                    key: "since",
+                    kind: .Str,
+                    description: "Only messages from this local day, YYYY-MM-DD, or time, YYYY-MM-DDTHH:MM, on: keeps old history out of the read",
+                    format: "moment",
+                },
+                flag("unread", "Only the messages after the last one the user read; the user's own replies among them stay"),
+                int("before_id", ""),
+                int("around_id", ""),
+            ],
+        ),
+        read(
+            "telegram_search",
+            "Search messages by text: in one chat, or in every chat when chat_id is omitted.",
+            [
+                required(str_("query", "")),
+                chat_id(),
+                int("from_id", "Only messages by this user id; needs chat_id"),
+                topic_id(),
+                date("since", "YYYY-MM-DD, your local time"),
+                date("until", "Last day to include, YYYY-MM-DD, your local time"),
+                limit(20, 100),
+            ],
+        ),
+        read("telegram_scheduled", "List the messages scheduled in a chat, by the time they go out.", [required(chat_id())]),
+        read(
+            "telegram_wait",
+            "Wait for new incoming messages in a chat, such as the answer to a message just sent, and return them; without `chat_id`, wait for any chat that `chats --unread` would list and return one row per chat. Says so when none came.",
+            [
+                chat_id(),
+                int("after_id", "Only messages after this id, e.g. the one a send returned; default: the latest one now"),
+                Param { key: "timeout", kind: .Int, description: "Seconds to wait, default 60", min: .Some(1), max: .Some(280) },
+            ],
+        ),
+        read(
+            "telegram_download",
+            "Download the photo, file, video or voice message attached to a message. Returns the local path. Files over 1 GB are refused.",
+            [required(chat_id()), message_id()],
+        ),
+        read(
+            "telegram_transcribe",
+            "Transcribe a voice, audio or video message on this Mac and return its text.",
+            [required(chat_id()), message_id()],
+        ),
+        write(
+            "telegram_send",
+            "Send a message as the user: text, files, or files with the text as caption. `schedule` sends it later.",
+            move send,
+        ),
+        move draft,
+        write(
+            "telegram_edit",
+            "Replace the text of one of the user's own messages.",
+            [required(chat_id()), chat_name(), message_id(), required(str_("text", "")), markdown()],
+        ),
+        write("telegram_delete", "Delete messages for everyone in the chat.", [required(chat_id()), chat_name(), message_ids()]),
+        write("telegram_unschedule", "Cancel scheduled messages before they go out.", [required(chat_id()), chat_name(), message_ids()]),
+        write(
+            "telegram_forward",
+            "Forward messages from one chat to another; chat_id and chat_name are the destination.",
+            [required(chat_id()), chat_name(), required(int("from_chat_id", "")), message_ids()],
+        ),
+        write(
+            "telegram_react",
+            "Set the reaction on a message; an empty emoji removes it.",
+            [required(chat_id()), chat_name(), message_id(), required(str_("emoji", ""))],
+        ),
+        write("telegram_mark_read", "Mark a chat as read, mentions included.", [required(chat_id()), chat_name()]),
+    ]
+}
+
+pub fn find(name: str) -> Option<Tool> {
+    for t in all() {
+        if t.name == name { return .Some(t.clone()) }
+    }
+    .None
+}
+
+/// The CLI command of a tool: telegram_mark_read is `opentg mark-read`.
+pub fn command_of(name: str) -> str {
+    let prefix: u64 = 9
+    if name.len() < prefix { return "" }
+    let tail = ""
+    tail.push(name[prefix..])
+    tail.replace("_", "-")
+}
+
+/// What JavaScript's `typeof` calls a value that came as JSON.
+fn received(v: std.json.Value) -> str {
+    match v {
+        .Null => "null",
+        .Bool { .. } => "boolean",
+        .Number { .. } => "number",
+        .Str { .. } => "string",
+        .List { .. } => "array",
+        .Object { .. } => "object",
+    }
+}
+
+fn expected(want: str, got: str) -> str { "Invalid input: expected $want, received $got" }
+
+/// The number as a whole one, when it is one that a double holds exactly: what zod's `int` takes.
+fn whole(v: std.json.Value) -> Option<i64> {
+    if !v.is_number() { return .None }
+    let n = if v.as_i64() is .Some(i) {
+        i
+    } else {
+        let .Some(f) = v.as_f64() else { return .None }
+        let i = f.to_i64()
+        if i.to_f64() != f { return .None }
+        i
+    }
+    if n > SAFE || n < -SAFE { .None } else { .Some(n) }
+}
+
+fn digits(s: str, from: u64, to: u64) -> Option<i64> {
+    let n: i64 = 0
+    for i in from..to {
+        let c = s.byte(i)
+        if c < '0' || c > '9' { return .None }
+        n = n * 10 + (c - '0').to_i64()
+    }
+    .Some(n)
+}
+
+/// YYYY-MM-DD that the calendar holds.
+fn is_date(s: str) -> bool {
+    if s.len() != 10 || s.byte(4) != '-' || s.byte(7) != '-' { return false }
+    let .Some(year) = digits(s, 0, 4) else { return false }
+    let .Some(month) = digits(s, 5, 7) else { return false }
+    let .Some(day) = digits(s, 8, 10) else { return false }
+    if month < 1 || month > 12 || day < 1 { return false }
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+    let most: i64 = if month == 2 {
+        if leap { 29 } else { 28 }
+    } else if month == 4 || month == 6 || month == 9 || month == 11 {
+        30
+    } else {
+        31
+    }
+    day <= most
+}
+
+/// The shape of a day or of a day and a minute; whether it exists is the handler's to say.
+fn is_moment(s: str) -> bool {
+    if s.len() != 10 && s.len() != 16 { return false }
+    if s.byte(4) != '-' || s.byte(7) != '-' { return false }
+    if digits(s, 0, 4).is_none() || digits(s, 5, 7).is_none() || digits(s, 8, 10).is_none() { return false }
+    s.len() == 10 || (s.byte(10) == 'T' && s.byte(13) == ':' && digits(s, 11, 13).is_some() && digits(s, 14, 16).is_some())
+}
+
+fn check_one(p: Param, kind: Kind, key: str, v: std.json.Value, mut issues: Vec<str>) {
+    if kind == .Int {
+        let .Some(n) = whole(v) else {
+            let want = if v.is_number() { "int" } else { "number" }
+            issues.push("$key: ${expected(want, received(v))}")
+            return
+        }
+        if p.min is .Some(least) && n < least { issues.push("$key: Too small: expected number to be >=$least") }
+        if p.max is .Some(most) && n > most { issues.push("$key: Too big: expected number to be <=$most") }
+    } else if kind == .Bool {
+        if !v.is_bool() { issues.push("$key: ${expected("boolean", received(v))}") }
+    } else if !p.choices.is_empty() {
+        let given = v.as_str_view()
+        if given is .Some(s) {
+            for c in p.choices {
+                if c == s { return }
+            }
+        }
+        let options = ""
+        for c in p.choices {
+            if options != "" { options.push("|") }
+            options.push("\"")
+            options.push(c)
+            options.push("\"")
+        }
+        issues.push("$key: Invalid option: expected one of $options")
+    } else if v.as_str_view() is .Some(s) {
+        if p.format == "date" && !is_date(s) { issues.push("$key: Invalid ISO date") }
+        if p.format == "moment" && !is_moment(s) {
+            issues.push("$key: Invalid string: must match pattern /$MOMENT_PATTERN/")
+        }
+    } else {
+        issues.push("$key: ${expected("string", received(v))}")
+    }
+}
+
+fn check_param(p: Param, args: std.json.Value, mut issues: Vec<str>) {
+    let found = args.get_view(p.key)
+    let .Some(v) = found else {
+        if p.required {
+            let want = if !p.choices.is_empty() { "string" } else {
+                match p.kind {
+                    .Str => "string",
+                    .Int => "number",
+                    .Bool => "boolean",
+                    .Strs => "array",
+                    .Ints => "array",
+                }
+            }
+            issues.push("${p.key}: ${expected(want, "undefined")}")
+        }
+        return
+    }
+    if p.kind != .Strs && p.kind != .Ints {
+        check_one(p, p.kind, p.key, v, mut issues)
+        return
+    }
+    let .List { items } = v else {
+        issues.push("${p.key}: ${expected("array", received(v))}")
+        return
+    }
+    if items.len() < p.min_items {
+        issues.push("${p.key}: Too small: expected array to have >=${p.min_items} items")
+    } else if p.max_items > 0 && items.len() > p.max_items {
+        issues.push("${p.key}: Too big: expected array to have <=${p.max_items} items")
+    } else {
+        let kind: Kind = if p.kind == .Strs { .Str } else { .Int }
+        for i in 0..items.len() {
+            check_one(p, kind, "${p.key}.$i", items.get(i), mut issues)
+        }
+    }
+}
+
+/// Types, required, ranges, choices and formats; unknown keys are ignored. One "key: what is wrong" a line.
+pub fn validate(t: Tool, args: std.json.Value) fails { opentg.Failed } {
+    if !args.is_object() {
+        fail opentg.Failed { message: "arguments: ${expected("object", received(args))}" }
+    }
+    let issues: Vec<str> = []
+    for p in t.params {
+        check_param(p, args, mut issues)
+    }
+    if !issues.is_empty() { fail opentg.Failed { message: std.text.join(issues, "\n") } }
+}
+
+fn item_schema(mut w: std.json.Writer, p: Param, kind: Kind) {
+    if kind == .Int {
+        w.field_str("type", "integer")
+        w.field_i64("minimum", p.min ?? -SAFE)
+        w.field_i64("maximum", p.max ?? SAFE)
+    } else if kind == .Bool {
+        w.field_str("type", "boolean")
+    } else {
+        w.field_str("type", "string")
+        if !p.choices.is_empty() {
+            w.key("enum")
+            w.value(opentg.util.strings(p.choices))
+        }
+        if p.format == "date" {
+            w.field_str("format", "date")
+            w.field_str("pattern", DATE_PATTERN)
+        } else if p.format == "moment" {
+            w.field_str("pattern", MOMENT_PATTERN)
+        }
+    }
+}
+
+/// JSON Schema of the arguments, for MCP.
+pub fn schema(t: Tool) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("$$schema", "http://json-schema.org/draft-07/schema#")
+    w.field_str("type", "object")
+    w.key("properties")
+    w.begin_object()
+    let needed: Vec<str> = []
+    for p in t.params {
+        w.key(p.key)
+        w.begin_object()
+        if p.kind == .Strs || p.kind == .Ints {
+            if p.min_items > 0 { w.field_u64("minItems", p.min_items) }
+            if p.max_items > 0 { w.field_u64("maxItems", p.max_items) }
+            w.field_str("type", "array")
+            w.key("items")
+            w.begin_object()
+            item_schema(mut w, p, if p.kind == .Strs { .Str } else { .Int })
+            w.end_object()
+        } else {
+            item_schema(mut w, p, p.kind)
+        }
+        if p.description != "" { w.field_str("description", p.description) }
+        w.end_object()
+        if p.required { needed.push(p.key.clone()) }
+    }
+    w.end_object()
+    if !needed.is_empty() {
+        w.key("required")
+        w.value(opentg.util.strings(needed))
+    }
+    w.end_object()
+    w.finish()
+}

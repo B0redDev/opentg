@@ -1,0 +1,434 @@
+namespace opentg.approval
+
+pub struct Bubble {
+    out: bool,
+    from: str,
+    text: str,
+    at: str,
+}
+
+pub struct Note {
+    /// `mute`, `clock`, `trash` or `info`.
+    icon: str,
+    text: str,
+}
+
+/// What the approval window shows; every string in it is drawn as text.
+pub struct Approval {
+    /// `slip`: who gets it and the whole text. `chat`: a piece of the chat, with what came before. `corner`: a card in the corner of the screen.
+    layout: str,
+    title: str,
+    /// The label of the button that approves.
+    action: str,
+    danger: bool,
+    chat_name: str,
+    chat_detail: str,
+    /// Messages already in the chat that the write answers or replaces, or that came just before it.
+    before: Vec<Bubble> = [],
+    /// Messages the write acts on: deleted, forwarded, reacted to.
+    subject: Vec<Bubble> = [],
+    text: str,
+    files: Vec<str> = [],
+    notes: Vec<Note> = [],
+}
+
+/// Where the question goes: the native window when there is one, else the page in a browser. All that the
+/// environment has to say about it, read once: asking needs no environment of its own.
+pub struct Window {
+    /// Whether there is a screen for anyone to answer on.
+    screen: bool = false,
+    /// opentg's folder: the turn lock, the browser's profile and the log.
+    home: str = "",
+    /// The environment of the native window, without what would load code into it.
+    env: Vec<str> = [],
+    /// `opentg-window` next to the executable, "" when it is not installed.
+    native: str = "",
+    /// A Chromium browser, for a window of its own that closing answers; "" when none.
+    browser: str = "",
+    /// Opens an address in the user's browser.
+    opener: str = "xdg-open",
+    seconds: u64 = 120,
+    /// What the native window may take to exit after its answer.
+    grace_ms: u64 = 2000,
+}
+
+const NO_SCREEN: str = "This machine has no screen to show the approval window on: nothing was done. `opentg setup --writes agent` leaves the approval to your agent's own prompt, `--writes draft` leaves drafts only."
+
+/// The answer is one short line.
+const ANSWER: u64 = 64
+const NOISE: u64 = 1024
+const TICK: u64 = 50_000_000
+/// The most connections of one page: a browser opens a few, some it sends nothing on.
+const CONNECTIONS: u64 = 32
+const CHROMIUM: [str; 6] = ["google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "brave-browser", "microsoft-edge"]
+
+fn bubbles(mut w: std.json.Writer, key: str, list: Vec<Bubble>) {
+    w.key(key)
+    w.begin_array()
+    for b in list {
+        w.begin_object()
+        w.field_bool("out", b.out)
+        w.field_str("from", b.from)
+        w.field_str("text", b.text)
+        w.field_str("at", b.at)
+        w.end_object()
+    }
+    w.end_array()
+}
+
+/// The request as `opentg-window` and the page read it.
+pub fn to_json(a: Approval, seconds: i64) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("layout", a.layout)
+    w.field_str("title", a.title)
+    w.field_str("action", a.action)
+    w.field_bool("danger", a.danger)
+    w.key("chat")
+    w.begin_object()
+    w.field_str("name", a.chat_name)
+    w.field_str("detail", a.chat_detail)
+    w.end_object()
+    bubbles(mut w, "before", a.before)
+    bubbles(mut w, "subject", a.subject)
+    w.field_str("text", a.text)
+    w.key("files")
+    w.begin_array()
+    for f in a.files {
+        w.str(f)
+    }
+    w.end_array()
+    w.key("notes")
+    w.begin_array()
+    for n in a.notes {
+        w.begin_object()
+        w.field_str("icon", n.icon)
+        w.field_str("text", n.text)
+        w.end_object()
+    }
+    w.end_array()
+    w.field_i64("seconds", seconds)
+    w.end_object()
+    w.finish()
+}
+
+/// The window of this machine. The native one is the file beside this program, never one found on PATH: whoever
+/// could put a program there would answer for the user.
+pub fn installed() -> Window needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let _ = try opentg.paths.make_home()
+    let w = Window {
+        screen: std.sys.Env.var_non_empty("DISPLAY").is_some() || std.sys.Env.var_non_empty("WAYLAND_DISPLAY").is_some(),
+        home: opentg.paths.home(),
+    }
+    // Whoever started the daemon chose its environment.
+    for pair in std.sys.Env.vars() {
+        if !loads_code(pair.0) { w.env.push("${pair.0}=${pair.1}") }
+    }
+    if (try std.sys.Process.self_path()) is .Ok(own) && (try std.path.parent(own)) is .Ok(dir) {
+        let beside = std.path.join(dir, "opentg-window")
+        if std.sys.Fs.exists(beside) ?? false { w.native = beside }
+    }
+    for name in CHROMIUM {
+        if std.sys.which(name, .BinaryOnly) is .Some(path) {
+            w.browser = path.clone()
+            break
+        }
+    }
+    w
+}
+
+fn loads_code(name: str) -> bool {
+    name.starts_with("LD_") || name.starts_with("DYLD_") || name == "GTK_MODULES" || name == "GTK_PATH"
+        || name == "GTK_EXE_PREFIX" || name == "GTK3_MODULES" || name == "GIO_MODULE_DIR" || name == "GIO_EXTRA_MODULES"
+        || name.starts_with("GDK_PIXBUF_MODULE")
+}
+
+/// Shows a write to the user and answers whether they approved it. Closing the window is a no, and so are two
+/// minutes without an answer.
+pub fn ask(a: Approval) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { opentg.Failed } {
+    ask_in(a, installed())?
+}
+
+/// `ask` through a given window.
+pub fn ask_in(a: Approval, w: Window) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { opentg.Failed } {
+    if !w.screen { fail opentg.Failed { message: NO_SCREEN } }
+    // One window at a time, across threads and processes: a lock on a file holds for each that opened it.
+    let turn = try {
+        std.sys.Fs.make_dir_all(w.home)?
+        std.sys.Fs.open(std.path.join(w.home, "approval.lock"), .ReadWriteCreate)?
+    } catch {
+        e => fail opentg.Failed.io(e),
+    }
+    defer std.sys.Fs.close_quiet(move turn)
+    loop {
+        // Given up on while it waited its turn: the user is not asked.
+        if std.tasks.scope_cancelled() { return false }
+        if (try std.sys.Fs.lock(turn, .ExclusiveNonBlocking)) is .Ok(_) { break }
+        std.sys.Clock.sleep(std.time.nanos(TICK))
+    }
+    if std.tasks.scope_cancelled() { return false }
+    let deadline = std.sys.Clock.now() + w.seconds * 1_000_000_000
+    if w.native != "" && native(a, w, deadline) is .Some(approved) { return approved }
+    page(a, w, deadline)?
+}
+
+fn over(deadline: u64) -> bool needs { std.sys.Clock } {
+    std.tasks.scope_cancelled() || std.sys.Clock.now() >= deadline
+}
+
+/// Keeps the first of what the window says on stderr and drops the rest: a full pipe nobody reads would stop it.
+fn drain(mut child: std.sys.IoChild, mut noise: std.bytes.Bytes) {
+    let chunk = std.bytes.Bytes.new()
+    for _ in 0..64 {
+        chunk.clear()
+        if (try child.read_stderr_within(mut chunk, 0)) is .Ok(n) && n > 0 {
+            let room = if noise.len() < NOISE { NOISE - noise.len() } else { 0 }
+            noise.push_bytes(chunk.view_of()[0..std.num.min(n, room)])
+        } else {
+            break
+        }
+    }
+}
+
+/// A line for the daemon's log.
+fn note(w: Window, line: str) needs { std.sys.Fs } {
+    let opened = try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(std.path.join(w.home, "daemon.log")), .Append, 384)
+    match move opened {
+        .Ok(fd) => {
+            let _ = try std.sys.Fs.write_all(fd, line)
+            std.sys.Fs.close_quiet(move fd)
+        },
+        .Err(_) => {},
+    }
+}
+
+struct Said {
+    bytes: std.bytes.Bytes,
+    /// Read to its end: a broken or open pipe is a no.
+    ended: bool = false,
+    broken: bool = false,
+}
+
+fn hear(mut child: std.sys.IoChild, mut said: Said, ns: u64) {
+    let read = try child.read_stdout_within(mut said.bytes, ns)
+    match read {
+        .Ok(n) => if n == 0 { said.ended = true },
+        .Err(e) => if !(e.kind is .TimedOut) { said.broken = true },
+    }
+}
+
+fn first_line(s: str) -> str {
+    let line = if (try s.find("\n")) is .Ok(at) { "${s[0..at]}" } else { s.clone() }
+    "${line.trim()}"
+}
+
+/// `opentg-window`: the request as JSON on its stdin, `approve` or `deny` on its stdout, then exit 0. The first
+/// line decides, and an `approve` stands only when the window then exits 0 within the grace with nothing more
+/// said. Anything else is a no; only one the system could not start at all (exit 127, such as without GTK 4.14)
+/// answers `.None`, which leaves the question to the page.
+fn native(a: Approval, w: Window, deadline: u64) -> Option<bool> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let command = std.sys.command(w.native)
+    command.env = .Some(w.env.clone())
+    let started = try std.sys.spawn_io(command, std.sys.SpawnOptions.piped())
+    let child = match move started {
+        .Ok(c) => c,
+        .Err(e) => {
+            note(w, "opentg-window: ${std.sys.IoKind.message(e.kind)}\n")
+            return .Some(false)
+        },
+    }
+    let _ = try child.write_all(to_json(a, w.seconds.to_i64()))
+    child.close_stdin()
+
+    let said = Said { bytes: std.bytes.Bytes.new() }
+    let noise = std.bytes.Bytes.new()
+    loop {
+        if said.ended || said.broken || said.bytes.len() > ANSWER || std.text.from_utf8_lossy(said.bytes.view_of()).contains("\n") {
+            break
+        }
+        if over(deadline) {
+            std.sys.IoChild.abort(move child)
+            return .Some(false)
+        }
+        hear(mut child, mut said, TICK)
+        drain(mut child, mut noise)
+    }
+    let flood = said.bytes.len() > ANSWER
+    let first = if flood { "" } else { first_line(std.text.from_utf8_lossy(said.bytes.view_of())) }
+    let grace_end = std.num.min(std.sys.Clock.now() + w.grace_ms * 1_000_000, deadline)
+    let approved: Option<bool> = if first == "deny" {
+        .Some(false)
+    } else {
+        let exit: Option<std.sys.Exit> = .None
+        loop {
+            if (try child.wait_within(TICK)) is .Ok(found) && found is .Some(how) { exit = .Some(how) }
+            drain(mut child, mut noise)
+            if exit.is_some() || over(grace_end) { break }
+        }
+        let code: i32 = match exit {
+            .Some(how) => match how {
+                .Code { code } => code.to_i32(),
+                _ => -1,
+            },
+            .None => -1,
+        }
+        if first == "approve" {
+            if code == 0 {
+                // Only the whole of what it said, read to its end.
+                while !said.ended && !said.broken && said.bytes.len() <= ANSWER && !over(grace_end) {
+                    hear(mut child, mut said, TICK)
+                }
+                let whole = std.text.from_utf8_lossy(said.bytes.view_of())
+                .Some(said.ended && said.bytes.len() <= ANSWER && whole.trim() == "approve")
+            } else {
+                .Some(false)
+            }
+        } else if code == 127 {
+            .None
+        } else {
+            .Some(false)
+        }
+    }
+    drain(mut child, mut noise)
+    std.sys.IoChild.abort(move child)
+    // What the window said on stderr is for the log.
+    if approved is .Some(yes) && !yes {
+        let why = std.text.from_utf8_lossy(noise.view_of())
+        if why.trim() != "" { note(w, "opentg-window: ${why.trim()}\n") }
+    }
+    approved
+}
+
+fn start_browser(w: Window, url: str, layout: str) -> Option<std.sys.IoChild> needs { std.sys.Process } {
+    if w.browser != "" {
+        let width: u64 = if layout == "slip" { 480 } else if layout == "chat" { 420 } else { 340 }
+        let command = std.sys.command(w.browser)
+        std.sys.arg(mut command, "--app=$url")
+        std.sys.arg(mut command, "--user-data-dir=${std.path.join(w.home, "window")}")
+        std.sys.arg(mut command, "--window-size=$width,400")
+        std.sys.arg(mut command, "--no-first-run")
+        std.sys.arg(mut command, "--no-default-browser-check")
+        std.sys.arg(mut command, "--password-store=basic")
+        let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true }
+        let started = try std.sys.spawn_io(command, options)
+        return match move started {
+            .Ok(child) => .Some(move child),
+            .Err(_) => .None,
+        }
+    }
+    if w.opener != "" { opentg.util.detached(w.opener, url) }
+    .None
+}
+
+/// A connection of the browser; `over` once it has had its answer or given up.
+linear struct Conn {
+    fd: std.os.Fd,
+    head: std.bytes.Bytes,
+    over: bool = false,
+}
+
+fn close_conn(move c: Conn) needs { std.sys.Net } {
+    let Conn { fd, head: _, over: _ } = move c
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// The page, served on loopback to the window it opens; only its own address can answer.
+fn page(a: Approval, w: Window, deadline: u64) -> bool needs { std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { opentg.Failed } {
+    let secret = try { std.sys.Random.bytes(16)? } catch {
+        _ => fail opentg.Failed { message: "The system gave no random bytes: nothing was done." },
+    }
+    let token = opentg.util.hex(secret)
+    let json = to_json(a, w.seconds.to_i64()).replace("<", "\\u003c")
+    let template = opentg.assets.APPROVE_PAGE
+    let at: u64 = template.find("__REQUEST__") ?? template.len()
+    let html = "${template[0..at]}$json${template[std.num.min(at + 11, template.len())..]}"
+    try {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let url = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}/$token"
+        let queue = std.sys.Poll.open()?
+        defer opentg.util.close_poller(mut queue)
+        std.sys.Poll.register_fd(mut queue, listener.borrow(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
+        let child: Vec<std.sys.IoChild> = Vec.new_linear()
+        defer child.drain_with { move c => std.sys.IoChild.abort(move c) }
+        match move start_browser(w, url, a.layout) {
+            .Some(c) => child.push_linear(move c),
+            .None => {},
+        }
+        let conns: Vec<Conn> = Vec.new_linear()
+        defer conns.drain_with { move c => close_conn(move c) }
+        let events: Vec<std.sys.PollEvent> = []
+        // 1 is approve, 2 is deny.
+        let verdict: u64 = 0
+        // A window the user closed is a no.
+        while verdict == 0 && !over(deadline) && !exited(mut child) {
+            let _ = std.sys.Poll.wait(mut queue, mut events, .Some(TICK))?
+            for event in events {
+                if event.token.raw == 0 {
+                    if conns.len() >= CONNECTIONS { continue }
+                    let accepted = try std.sys.Net.accept(listener)
+                    match move accepted {
+                        .Ok(fd) => {
+                            // Kept before anything can fail: what is in the list is closed with it.
+                            conns.push_linear(Conn { fd, head: std.bytes.Bytes.new() })
+                            let at = conns.len()
+                            std.sys.Poll.register_fd(mut queue, conns[at - 1].fd.borrow(), std.sys.Token { raw: at }, std.sys.Interest.of(.Readable))?
+                        },
+                        .Err(_) => {},
+                    }
+                } else {
+                    let i = event.token.raw - 1
+                    if conns[i].over { continue }
+                    let said = answer(mut conns[i], token, html)
+                    if said is .Some(v) {
+                        conns[i].over = true
+                        std.sys.Poll.deregister_fd(mut queue, conns[i].fd.borrow())?
+                        let _ = try std.sys.Net.shutdown_write(conns[i].fd)
+                        if v != 0 && verdict == 0 { verdict = v }
+                    }
+                }
+            }
+        }
+        verdict == 1
+    } catch {
+        e => fail opentg.Failed.io(e),
+    }
+}
+
+fn exited(mut children: Vec<std.sys.IoChild>) -> bool {
+    for child in mut children {
+        if (try child.try_wait()) is .Ok(ended) && ended.is_some() { return true }
+    }
+    false
+}
+
+/// Reads what a connection has and answers it once its headers are all there. `.None` while they are not;
+/// otherwise 1 to approve, 2 to deny, 0 for anything else.
+fn answer(mut c: Conn, token: str, html: str) -> Option<u64> needs { std.sys.Net } {
+    if (std.sys.Net.recv_upto(c.fd, mut c.head, 4096) ?? 0) == 0 { return .Some(0) }
+    let request = std.text.from_utf8_lossy(c.head.view_of())
+    if !request.contains("\r\n\r\n") {
+        return if c.head.len() > 16384 { .Some(0) } else { .None }
+    }
+    let words = first_line(request).split(" ")
+    let method = if words.len() > 0 { words[0].clone() } else { "" }
+    let target = if words.len() > 1 { words[1].clone() } else { "" }
+    let path = if (try target.find("?")) is .Ok(q) { "${target[0..q]}" } else { target }
+    let status = "200 OK"
+    let body: str = ""
+    let headers = ""
+    let verdict: u64 = 0
+    if method == "GET" && path == "/$token" {
+        headers = "content-type: text/html; charset=utf-8\r\ncache-control: no-store\r\n"
+        body = html.clone()
+    } else if method == "POST" && path == "/$token/approve" {
+        verdict = 1
+    } else if method == "POST" && path == "/$token/deny" {
+        verdict = 2
+    } else {
+        status = "404 Not Found"
+        body = "Not found"
+    }
+    let _ = try std.sys.Net.send(c.fd, "HTTP/1.1 $status\r\n${headers}content-length: ${body.len()}\r\nconnection: close\r\n\r\n$body")
+    .Some(verdict)
+}

@@ -1,0 +1,55 @@
+// The saved session, in the format of mtcute's string sessions: a login made by the earlier opentg goes on working.
+namespace opentg.session
+
+pub struct Session { server: opentg.mt.Server, user: i64, bot: bool, key: Vec<u8> }
+
+const VERSION: u8 = 3
+
+pub fn write(s: Session) -> str {
+    let dc: Vec<u8> = [2, s.server.dc.to_u8(), if s.server.testing { 4 } else { 0 }]
+    opentg.tl.put_bytes(mut dc, std.bytes.of_str(s.server.ip))
+    dc.push_u32_le(s.server.port.to_u32())
+    let out: Vec<u8> = [VERSION]
+    out.push_u32_le(1)
+    opentg.tl.put_bytes(mut out, dc)
+    out.push_u64_le(s.user.cast_unsigned())
+    out.push_u32_le(if s.bot { 0x997275b5 } else { 0xbc799737 })
+    opentg.tl.put_bytes(mut out, s.key)
+    std.enc.base64_str(out, .UrlNoPad)
+}
+
+pub fn read(text: str) -> Session fails { opentg.Failed } {
+    try {
+        let bare = text.replace("=", "")
+        let d = std.enc.base64_decode_vec(std.bytes.of_str(bare), .UrlNoPad)?
+        let at = opentg.tl.Cursor { pos: 0 }
+        if opentg.tl.take(d, mut at, 1)?[0] != VERSION { fail opentg.tl.Bad { message: "version" } }
+        let flags = opentg.tl.u32_at(d, mut at)?
+        let dc = opentg.tl.bytes_at(d, mut at)?
+        if flags & 4 != 0 { let _ = opentg.tl.bytes_at(d, mut at)? }
+        let user: i64 = 0
+        let bot = false
+        if flags & 1 != 0 {
+            user = opentg.tl.i64_at(d, mut at)?
+            bot = opentg.tl.u32_at(d, mut at)? == 0x997275b5
+        }
+        let key = opentg.crypto.cat([opentg.tl.bytes_at(d, mut at)?])
+        if key.len() != 256 { fail opentg.tl.Bad { message: "key" } }
+
+        let from = opentg.tl.Cursor { pos: 0 }
+        let head = opentg.tl.take(dc, mut from, 3)?
+        let ip = std.text.from_utf8_slice(opentg.tl.bytes_at(dc, mut from)?)?
+        let port = opentg.tl.u32_at(dc, mut from)?
+        let testing = head[2] & 4 != 0 || flags & 2 != 0
+        // IPv6 sessions go through the same data center's IPv4 address.
+        let server = if head[2] & 1 != 0 { opentg.tg.address(head[1].to_i64(), testing) } else {
+            opentg.mt.Server { dc: head[1].to_i64(), ip, port: (port & 65535).to_u16(), testing }
+        }
+        Session { server, user, bot, key }
+    } catch {
+        opentg.tl.Bad { .. } => fail damaged()
+        std.Malformed { .. } => fail damaged()
+    }
+}
+
+priv fn damaged() -> opentg.Failed { opentg.Failed { message: "The saved session is damaged: run `opentg auth logout`, then `opentg setup`." } }

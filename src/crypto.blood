@@ -1,0 +1,186 @@
+namespace opentg.crypto
+
+/// AES-256, for the IGE mode MTProto uses and std.crypto does not offer.
+/// ponytail: table lookups, not constant time: another process on this machine could time them. AES-NI if std exposes it.
+pub struct Aes { ek: [u32; 60], dk: [u32; 60] }
+
+priv fn sub_word(w: u32) -> u32 {
+    (SBOX[(w >> 24).to_u64()] << 24) | (SBOX[((w >> 16) & 255).to_u64()] << 16) | (SBOX[((w >> 8) & 255).to_u64()] << 8) | SBOX[(w & 255).to_u64()]
+}
+
+priv fn word_at(d: [u8], at: u64) -> u32 {
+    (d[at].to_u32() << 24) | (d[at + 1].to_u32() << 16) | (d[at + 2].to_u32() << 8) | d[at + 3].to_u32()
+}
+
+priv fn put_word(mut d: [u8], at: u64, w: u32) {
+    d[at] = (w >> 24).to_u8()
+    d[at + 1] = ((w >> 16) & 255).to_u8()
+    d[at + 2] = ((w >> 8) & 255).to_u8()
+    d[at + 3] = (w & 255).to_u8()
+}
+
+priv fn inv_mix(w: u32) -> u32 {
+    TD[SBOX[(w >> 24).to_u64()].to_u64()]
+        ^ TD[SBOX[((w >> 16) & 255).to_u64()].to_u64()].rotate_right(8)
+        ^ TD[SBOX[((w >> 8) & 255).to_u64()].to_u64()].rotate_right(16)
+        ^ TD[SBOX[(w & 255).to_u64()].to_u64()].rotate_right(24)
+}
+
+pub fn Aes.new(key: [u8]) -> Aes requires key.len == 32 {
+    let ek: [u32; 60] = [0; 60]
+    for i in 0..8 { ek[i] = word_at(key, i * 4) }
+    let rcon: u32 = 1
+    for i in 8..60 {
+        let t = ek[i - 1]
+        if i % 8 == 0 {
+            t = sub_word(t.rotate_left(8)) ^ (rcon << 24)
+            rcon <<= 1
+        } else if i % 8 == 4 {
+            t = sub_word(t)
+        }
+        ek[i] = ek[i - 8] ^ t
+    }
+    let dk: [u32; 60] = [0; 60]
+    for round in 0..15 {
+        for j in 0..4 {
+            let w = ek[(14 - round) * 4 + j]
+            dk[round * 4 + j] = if round == 0 || round == 14 { w } else { inv_mix(w) }
+        }
+    }
+    Aes { ek, dk }
+}
+
+priv fn encrypt_block(k: Aes, mut s: [u32; 4]) {
+    let a = s[0] ^ k.ek[0]
+    let b = s[1] ^ k.ek[1]
+    let c = s[2] ^ k.ek[2]
+    let d = s[3] ^ k.ek[3]
+    for r in 1..14 {
+        let at = r * 4
+        let na = TE[(a >> 24).to_u64()] ^ TE[((b >> 16) & 255).to_u64()].rotate_right(8) ^ TE[((c >> 8) & 255).to_u64()].rotate_right(16) ^ TE[(d & 255).to_u64()].rotate_right(24) ^ k.ek[at]
+        let nb = TE[(b >> 24).to_u64()] ^ TE[((c >> 16) & 255).to_u64()].rotate_right(8) ^ TE[((d >> 8) & 255).to_u64()].rotate_right(16) ^ TE[(a & 255).to_u64()].rotate_right(24) ^ k.ek[at + 1]
+        let nc = TE[(c >> 24).to_u64()] ^ TE[((d >> 16) & 255).to_u64()].rotate_right(8) ^ TE[((a >> 8) & 255).to_u64()].rotate_right(16) ^ TE[(b & 255).to_u64()].rotate_right(24) ^ k.ek[at + 2]
+        let nd = TE[(d >> 24).to_u64()] ^ TE[((a >> 16) & 255).to_u64()].rotate_right(8) ^ TE[((b >> 8) & 255).to_u64()].rotate_right(16) ^ TE[(c & 255).to_u64()].rotate_right(24) ^ k.ek[at + 3]
+        a = na
+        b = nb
+        c = nc
+        d = nd
+    }
+    s[0] = last(SBOX, a, b, c, d) ^ k.ek[56]
+    s[1] = last(SBOX, b, c, d, a) ^ k.ek[57]
+    s[2] = last(SBOX, c, d, a, b) ^ k.ek[58]
+    s[3] = last(SBOX, d, a, b, c) ^ k.ek[59]
+}
+
+priv fn last(t: [u32], a: u32, b: u32, c: u32, d: u32) -> u32 {
+    (t[(a >> 24).to_u64()] << 24) | (t[((b >> 16) & 255).to_u64()] << 16) | (t[((c >> 8) & 255).to_u64()] << 8) | t[(d & 255).to_u64()]
+}
+
+priv fn decrypt_block(k: Aes, mut s: [u32; 4]) {
+    let a = s[0] ^ k.dk[0]
+    let b = s[1] ^ k.dk[1]
+    let c = s[2] ^ k.dk[2]
+    let d = s[3] ^ k.dk[3]
+    for r in 1..14 {
+        let at = r * 4
+        let na = TD[(a >> 24).to_u64()] ^ TD[((d >> 16) & 255).to_u64()].rotate_right(8) ^ TD[((c >> 8) & 255).to_u64()].rotate_right(16) ^ TD[(b & 255).to_u64()].rotate_right(24) ^ k.dk[at]
+        let nb = TD[(b >> 24).to_u64()] ^ TD[((a >> 16) & 255).to_u64()].rotate_right(8) ^ TD[((d >> 8) & 255).to_u64()].rotate_right(16) ^ TD[(c & 255).to_u64()].rotate_right(24) ^ k.dk[at + 1]
+        let nc = TD[(c >> 24).to_u64()] ^ TD[((b >> 16) & 255).to_u64()].rotate_right(8) ^ TD[((a >> 8) & 255).to_u64()].rotate_right(16) ^ TD[(d & 255).to_u64()].rotate_right(24) ^ k.dk[at + 2]
+        let nd = TD[(d >> 24).to_u64()] ^ TD[((c >> 16) & 255).to_u64()].rotate_right(8) ^ TD[((b >> 8) & 255).to_u64()].rotate_right(16) ^ TD[(a & 255).to_u64()].rotate_right(24) ^ k.dk[at + 3]
+        a = na
+        b = nb
+        c = nc
+        d = nd
+    }
+    s[0] = last(INV_SBOX, a, d, c, b) ^ k.dk[56]
+    s[1] = last(INV_SBOX, b, a, d, c) ^ k.dk[57]
+    s[2] = last(INV_SBOX, c, b, a, d) ^ k.dk[58]
+    s[3] = last(INV_SBOX, d, c, b, a) ^ k.dk[59]
+}
+
+/// IGE in place. `iv` is the 32 bytes MTProto derives: the previous ciphertext, then the previous plaintext.
+priv fn ige(k: Aes, iv: [u8], mut data: [u8], encrypt: bool) requires iv.len == 32 && data.len % 16 == 0 {
+    // `x` is mixed in before the cipher, `y` after it.
+    let x: [u32; 4] = [0; 4]
+    let y: [u32; 4] = [0; 4]
+    for j in 0..4 {
+        x[j] = word_at(iv, if encrypt { j * 4 } else { 16 + j * 4 })
+        y[j] = word_at(iv, if encrypt { 16 + j * 4 } else { j * 4 })
+    }
+    let at: u64 = 0
+    while at < data.len {
+        let input: [u32; 4] = [0; 4]
+        let s: [u32; 4] = [0; 4]
+        for j in 0..4 {
+            input[j] = word_at(data, at + j * 4)
+            s[j] = input[j] ^ x[j]
+        }
+        if encrypt { encrypt_block(k, mut s) } else { decrypt_block(k, mut s) }
+        for j in 0..4 {
+            x[j] = s[j] ^ y[j]
+            y[j] = input[j]
+            put_word(mut data, at + j * 4, x[j])
+        }
+        at += 16
+    }
+}
+
+pub fn ige_encrypt(key: [u8], iv: [u8], mut data: [u8]) { ige(Aes.new(key), iv, mut data, true) }
+
+pub fn ige_decrypt(key: [u8], iv: [u8], mut data: [u8]) { ige(Aes.new(key), iv, mut data, false) }
+
+/// Joins byte slices.
+pub fn cat(parts: [[u8]]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for p in parts { out.push_bytes(p) }
+    out
+}
+
+pub fn xor(a: [u8], b: [u8]) -> Vec<u8> requires a.len == b.len {
+    let out: Vec<u8> = Vec.with_capacity(a.len)
+    for i in 0..a.len { out.push(a[i] ^ b[i]) }
+    out
+}
+
+pub fn sha1(d: [u8]) -> Vec<u8> {
+    let h = std.crypto.sha1(d)
+    cat([h])
+}
+
+pub fn sha256(d: [u8]) -> Vec<u8> {
+    let h = std.crypto.sha256(d)
+    cat([h])
+}
+
+/// Splits the product of two primes the handshake starts with (Pollard's rho); the smaller comes first.
+pub fn factor(pq: u64) -> (u64, u64) requires pq > 3 {
+    if pq % 2 == 0 { return (2, pq / 2) }
+    let c: u64 = 1
+    loop {
+        let x: u64 = 2
+        let y: u64 = 2
+        let d: u64 = 1
+        while d == 1 {
+            x = step(x, c, pq)
+            y = step(step(y, c, pq), c, pq)
+            d = gcd(if x > y { x - y } else { y - x }, pq)
+        }
+        if d != pq {
+            let e = pq / d
+            return if d < e { (d, e) } else { (e, d) }
+        }
+        c += 1
+    }
+}
+
+priv fn step(x: u64, c: u64, n: u64) -> u64 {
+    let r = (try std.u64.div_rem_wide(std.u64.mul_wide(x, x), n)).ok().unwrap_or((0, 0)).1
+    if r >= n - c { r - (n - c) } else { r + c }
+}
+
+priv fn gcd(a: u64, b: u64) -> u64 {
+    loop (a: u64 = a, b: u64 = b) {
+        if b == 0 { break a }
+        continue(b, a % b)
+    }
+}

@@ -1,0 +1,81 @@
+namespace opentg.md
+
+priv fn dump(s: str) -> str {
+    let p = parse(s)
+    let out = opentg.text.quote(p.text)
+    for e in p.entities {
+        out.push(" | ${e.kind}@${e.offset}+${e.length}")
+        if e.kind == "messageEntityTextUrl" { out.push(" url=${e.url}") }
+        if !e.lang.is_empty() { out.push(" lang=${e.lang}") }
+    }
+    out
+}
+
+test "markdown parses as in mtcute" {
+    assert dump("plain text") == "\"plain text\""
+    assert dump("**bold** __italic__ --under-- ~~strike~~ ||spoiler|| `code`") == "\"bold italic under strike spoiler code\" | messageEntityBold@0+4 | messageEntityItalic@5+6 | messageEntityUnderline@12+5 | messageEntityStrike@18+6 | messageEntitySpoiler@25+7 | messageEntityCode@33+4"
+    assert dump("**bold __both__ still**") == "\"bold both still\" | messageEntityItalic@5+4 | messageEntityBold@0+15"
+    assert dump("**__a b__**") == "\"a b\" | messageEntityItalic@0+3 | messageEntityBold@0+3"
+    assert dump("**crossed __over** end__") == "\"crossed over end\" | messageEntityBold@0+12 | messageEntityItalic@8+8"
+    assert dump("unclosed **bold") == "\"unclosed **bold\""
+    assert dump("unclosed __a **b") == "\"unclosed __a **b\""
+    assert dump("**") == "\"**\""
+    assert dump("**a** **b") == "\"a **b\" | messageEntityBold@0+1"
+    assert dump("a `code unclosed **x**") == "\"a `code unclosed x\" | messageEntityBold@17+1"
+    assert dump("```py\nprint(1)\n```") == "\"print(1)\" | messageEntityPre@0+8 lang=py"
+    assert dump("```\nx = 1\n```") == "\"x = 1\" | messageEntityPre@0+5"
+    assert dump("```js\nlet a = `b`\n``` after") == "\"let a = `b` after\" | messageEntityPre@0+11 lang=js"
+    assert dump("```unclosed\ncode **b**") == "\"```unclosed\\ncode b\" | messageEntityBold@17+1"
+    assert dump("```no newline") == "\"```no newline\""
+    assert dump("```") == "\"```\""
+    assert dump("`a` ```x") == "\"a ```x\" | messageEntityCode@0+1"
+    assert dump("before\n```\n**not bold**\n```\nafter") == "\"before\\n**not bold**\\nafter\" | messageEntityPre@7+12"
+    assert dump("[text](https://example.com)") == "\"text\" | messageEntityTextUrl@0+4 url=https://example.com"
+    assert dump("[**bold link**](//example.com/a_b)") == "\"bold link\" | messageEntityBold@0+9 | messageEntityTextUrl@0+9 url=http://example.com/a_b"
+    assert dump("[not a link] here") == "\"[not a link] here\""
+    assert dump("[**a**] x") == "\"[a] x\" | messageEntityBold@0+1"
+    assert dump("[unclosed") == "\"[unclosed\""
+    assert dump("[a](http://x") == "\"[a](http://x\""
+    assert dump("[a](") == "\"[a](\""
+    assert dump("[](http://x)") == "\"\""
+    assert dump("[x]()") == "\"x\""
+    assert dump("[a [b] c](d)") == "\"[a [b] c](d)\""
+    assert dump("\\*\\*not bold\\*\\*") == "\"**not bold**\""
+    assert dump("a\\\\b \\[c](d) \\`e`") == "\"a\\\\b [c](d) `e`\""
+    assert dump("`a\\`b`") == "\"a`b\" | messageEntityCode@0+3"
+    assert dump("[u](http://x/\\)y)") == "\"u\" | messageEntityTextUrl@0+1 url=http://x/)y"
+    assert dump("😀 **bold 😀** tail") == "\"😀 bold 😀 tail\" | messageEntityBold@3+7"
+    assert dump("👩\u{200d}👩\u{200d}👧 __é한__ [🇮🇹](http://x)") == "\"👩\u{200d}👩\u{200d}👧 é한 🇮🇹\" | messageEntityItalic@9+2 | messageEntityTextUrl@12+4 url=http://x"
+    assert dump("  \n  **  padded  **  \n ") == "\"padded\" | messageEntityBold@0+6"
+    assert dump("   lead **x**") == "\"lead x\" | messageEntityBold@5+1"
+    assert dump("> quoted\n> more\nplain\n> again") == "\"quoted\\nmore\\nplain\\nagain\" | messageEntityBlockquote@0+11 | messageEntityBlockquote@18+5"
+    assert dump(">no space **b**") == "\"no space b\" | messageEntityBold@9+1 | messageEntityBlockquote@0+10"
+    assert dump(">\n>x") == "\"x\" | messageEntityBlockquote@0+1"
+    assert dump("a > b") == "\"a > b\""
+    assert dump("**a\n   b**") == "\"a\\nb\" | messageEntityBold@0+3"
+    assert dump("line one\n\n\n   line two") == "\"line one\\n\\n\\nline two\""
+    assert dump("-- - -a- ---") == "\"- -a- -\" | messageEntityUnderline@0+6"
+    assert dump("~a~ |b| *c* _d_") == "\"~a~ |b| *c* _d_\""
+    assert dump("\"quotes\" $$dollar") == "\"\\\"quotes\\\" $$dollar\""
+    assert dump("**[a**](b)") == "\"a\" | messageEntityBold@0+1 | messageEntityTextUrl@0+1 url=b"
+    assert dump("`[a](b)`") == "\"[a](b)\" | messageEntityCode@0+6"
+    assert dump("[`a]`") == "\"[a]\" | messageEntityCode@1+2"
+    assert dump("__ x ** __ **__y") == "\"x   __y\" | messageEntityItalic@0+3 | messageEntityBold@2+2"
+    assert dump("[m](tg://user?id=42)") == "\"m\" | messageEntityMentionName@0+1"
+}
+
+test "mentions, custom emoji and dates keep their tg address" {
+    let p = parse("[a](tg://user?id=42&hash=-1f) [b](tg://user?id=7) [c](tg://emoji?id=5368324170671202286) [d](tg://time?unix=1700000000&format=r) [e](tg://user?id=x)")
+    let kinds = ["inputMessageEntityMentionName", "messageEntityMentionName", "messageEntityCustomEmoji", "messageEntityFormattedDate", "messageEntityTextUrl"]
+    assert p.text == "a b c d e"
+    assert p.entities.len() == kinds.len()
+    for i in 0..kinds.len() {
+        assert p.entities[i].kind == kinds[i]
+    }
+    assert p.entities[0].url == "tg://user?id=42&hash=-1f"
+    assert p.entities[2].url == "tg://emoji?id=5368324170671202286"
+}
+
+test "a backslash at the very end stays" {
+    assert parse("a\\").text == "a\\"
+}

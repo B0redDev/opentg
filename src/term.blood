@@ -1,0 +1,44 @@
+namespace opentg.term
+
+pub fn tty() -> bool needs { std.sys.Stdio } {
+    std.sys.Stdio.is_tty(0)
+}
+
+/// A line on stdout; a closed pipe is not worth failing for.
+pub fn say(text: str) needs { std.sys.Stdio } {
+    let line = text.clone()
+    line.push("\n")
+    let _ = try std.sys.Stdio.write_out(line)
+}
+
+/// One line of stdin without its newline; `.None` at the end of input.
+pub fn line() -> Option<str> needs { std.sys.Stdio } {
+    let got = std.bytes.Bytes.new()
+    let byte = std.bytes.Bytes.new()
+    loop {
+        byte.clear()
+        // One byte at a time: what follows the line stays for the next question.
+        if (std.sys.Stdio.read_in_max(mut byte, 1) ?? 0) == 0 {
+            if got.is_empty() { return .None }
+            break
+        }
+        if byte.view_of()[0] == '\n' { break }
+        got.push_bytes(byte.view_of())
+    }
+    .Some(std.text.from_utf8_lossy(got.view_of()))
+}
+
+/// Asks on the terminal; a `hidden` answer is not echoed.
+pub fn ask(question: str, hidden: bool) -> str needs { std.sys.Stdio, std.sys.Tty } fails { opentg.Failed } {
+    if !tty() { fail opentg.Failed { message: "Run this in a terminal: it has questions for you." } }
+    let _ = try std.sys.Stdio.write_out("$question ")
+    if !hidden {
+        let answer = line() ?? ""
+        return "${answer.trim()}"
+    }
+    let typed = try { std.sys.Tty.prompt_no_echo("", 4096)? } catch {
+        _ => fail opentg.Failed { message: "No answer to \"$question\"" },
+    }
+    let answer = std.text.from_utf8_lossy(typed.view_of())
+    "${answer.trim()}"
+}

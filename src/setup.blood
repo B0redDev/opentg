@@ -1,0 +1,395 @@
+namespace opentg.setup
+
+const NOT_SET_UP: str = "opentg is not set up yet: run `opentg setup` in a terminal."
+/// From the strictest to the loosest: a step to the right needs the user's own yes, in the window.
+const LOOSENESS: [str; 4] = ["readonly", "draft", "dialog", "agent"]
+
+fn policy_text(policy: str) -> str {
+    if policy == "dialog" {
+        "opentg asks you in a window before a write"
+    } else if policy == "agent" {
+        "only the agent's own prompt stands before a write"
+    } else if policy == "draft" {
+        "agents can only leave drafts"
+    } else {
+        "agents can write nothing"
+    }
+}
+
+fn looseness(policy: str) -> u64 {
+    for i in 0..4 {
+        if LOOSENESS[i] == policy { return i }
+    }
+    0
+}
+
+/// Lets the user pick one of a few options; the first is the recommended one and what Enter takes.
+pub fn choose(question: str, labels: [str]) -> u64 needs { std.sys.Stdio } {
+    opentg.term.say("\n$question")
+    for i in 0..labels.len() {
+        opentg.term.say("  ${i + 1}. ${labels[i]}")
+    }
+    loop {
+        let _ = try std.sys.Stdio.write_out("Choice [1]: ")
+        let answer = opentg.term.line() ?? ""
+        let typed = answer.trim()
+        if typed == "" { break 0 }
+        let n: u64 = std.num.parse_u64(typed) ?? 0
+        if n >= 1 && n <= labels.len() { break n - 1 }
+        opentg.term.say("Type a number from 1 to ${labels.len()}, or press Enter for 1.")
+        continue()
+    }
+}
+
+fn pick_store(kind: Option<str>, vault: Option<str>, item: Option<str>, account: Option<str>) -> opentg.config.StoreConfig needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Tty } fails { opentg.Failed } {
+    let picked = if kind is .Some(k) {
+        if k != "keychain" && k != "1password" && k != "file" {
+            fail opentg.Failed { message: "--store takes keychain, 1password or file, not \"$k\"." }
+        }
+        k.clone()
+    } else {
+        let kinds: Vec<str> = []
+        let labels: Vec<str> = []
+        if opentg.store.keychain_works() {
+            kinds.push("keychain")
+            labels.push("The system keychain")
+        }
+        if std.sys.which("op", .BinaryOnly).is_some() {
+            kinds.push("1password")
+            labels.push("1Password, through its `op` command")
+        }
+        kinds.push("file")
+        labels.push("A file only you can read, in ${opentg.paths.home()}")
+        if opentg.term.tty() {
+            kinds[choose("Where should the Telegram session be kept? Whoever has it can act as you.", labels)].clone()
+        } else {
+            kinds[0].clone()
+        }
+    }
+    if picked == "keychain" { return .Keychain }
+    if picked == "file" { return .File }
+    let chosen = if vault is .Some(v) {
+        v.clone()
+    } else if opentg.term.tty() {
+        let typed = opentg.term.ask("1Password vault [Private]:", false)?
+        if typed == "" { "Private" } else { typed }
+    } else {
+        "Private"
+    }
+    .OnePassword { account: account.clone(), vault: move chosen, item: item.clone() ?? "opentg" }
+}
+
+fn pick_writes() -> str needs { std.sys.Stdio } {
+    let values: [str; 4] = ["dialog", "agent", "draft", "readonly"]
+    values[choose("What should stand between an agent and a message sent as you?", [
+        "A window of opentg that shows the message and waits for your Approve",
+        "The agent's own prompt (opentg wires it below), and nothing more",
+        "Nothing is ever sent: agents can only leave drafts for you to send",
+        "Agents can read, and write nothing",
+    ])].clone()
+}
+
+fn pick_window() -> str needs { std.sys.Stdio } {
+    let values: [str; 3] = ["slip", "chat", "corner"]
+    values[choose("How should that window show a write?", [
+        "Slip: who gets it in the title, and the whole text under it",
+        "Chat: the message in its chat, after the last ones there (one more read for each approval)",
+        "Corner: a small card at the top right of the screen; you hold its button down to approve",
+    ])].clone()
+}
+
+fn credentials(store: opentg.store.Store, writes: str) -> (i64, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Tty } fails { opentg.Failed } {
+    let page = "https://my.telegram.org/apps"
+    opentg.term.say("\nTelegram wants every client to bring its own app. Opening $page:\ncreate one (any title, platform Desktop) and copy its api_id and api_hash here.")
+    opentg.util.detached("xdg-open", page)
+    let id = opentg.term.ask("api_id:", false)?
+    let hash = opentg.term.ask("api_hash:", true)?
+    let number: i64 = std.num.parse_i64(id) ?? 0
+    if number <= 0 || !hex32(hash) {
+        fail opentg.Failed { message: "api_id is a number and api_hash is 32 hex characters: copy them again from the page." }
+    }
+    // Saved before the login, with the policy, so a login that fails asks for neither again.
+    store.save(opentg.store.Secrets { api_id: number, api_hash: hash.clone(), writes: writes.clone() })?
+    (number, move hash)
+}
+
+fn hex32(s: str) -> bool {
+    if s.len() != 32 { return false }
+    for i in 0..32 {
+        let c = s.byte(i)
+        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { return false }
+    }
+    true
+}
+
+/// Logs in and keeps the session in `store`; `writes` "" keeps the policy it holds.
+pub fn login(phone: bool, store: opentg.store.Store, writes: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Tty, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Clock, std.sys.Random, std.sys.Poll, std.tasks.Tasks } fails { opentg.Failed } {
+    let saved = store.read()?
+    if saved.session != "" { fail opentg.Failed { message: "Already logged in: run `opentg auth logout` first." } }
+    let policy = if writes != "" { writes.clone() } else { saved.writes.clone() }
+    let known = saved.api_id != 0 && saved.api_hash != ""
+    let (api_id, api_hash) = if known { (saved.api_id, saved.api_hash.clone()) } else { credentials(store, policy)? }
+    if known && policy != saved.writes {
+        store.save(opentg.store.Secrets { api_id, api_hash: api_hash.clone(), writes: policy.clone() })?
+    }
+    // A QR code needs a terminal to be drawn in.
+    let me = opentg.login.login(phone || !opentg.term.tty(), api_id, api_hash)?
+    store.save(opentg.store.Secrets { api_id, api_hash, session: me.session.clone(), writes: policy })?
+    opentg.term.say("Logged in as ${me.name}. The session is in ${store.where_()}.")
+}
+
+pub fn logout() needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } fails { opentg.Failed } {
+    let store = opentg.store.open(opentg.config.load()?.store)
+    let saved = store.read()?
+    // A session Telegram already ended (Settings, Devices) keeps the daemon from starting: forgetting it must not need it.
+    let done = try {
+        opentg.rpc.ask("logout", true)?
+    } catch {
+        opentg.Failed { message } if message.contains("Telegram API error 401") => "Telegram had already ended the session.",
+        e => fail e,
+    }
+    opentg.term.say(done)
+    // Before the daemon stops, which may be gone already: whatever happens next, `login` finds no session.
+    if saved.api_id != 0 && saved.api_hash != "" {
+        store.save(opentg.store.Secrets { api_id: saved.api_id, api_hash: saved.api_hash.clone(), writes: saved.writes.clone() })?
+    }
+    let _ = try opentg.rpc.ask("stop", false)
+}
+
+/// Asks before letting agents do more than they could: in the window, or on the terminal of a machine with no screen.
+pub fn loosen(from: str, to: str, layout: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Tty } fails { opentg.Failed } {
+    let title = "Let agents write with \"$to\"?"
+    let text = "From now on ${policy_text(to)}.\nUntil now ${policy_text(from)}."
+    let refused = opentg.Failed { message: "You did not approve the change: the write policy stays as it was." }
+    let window = opentg.approval.installed()
+    if window.screen {
+        let request = opentg.approval.Approval {
+            layout: layout.clone(),
+            title,
+            action: "Change",
+            danger: true,
+            chat_name: "opentg",
+            chat_detail: "write policy",
+            text,
+        }
+        if !opentg.approval.ask_in(request, window)? { fail refused }
+    } else if opentg.term.tty() {
+        opentg.term.say("\n$title\n$text")
+        if opentg.term.ask("Type yes to approve:", false)? != "yes" { fail refused }
+    } else {
+        fail opentg.Failed { message: "This machine has no screen and this is not a terminal, so nobody can be asked: the write policy stays as it was." }
+    }
+}
+
+struct Check {
+    ok: bool,
+    what: str,
+    fix: str,
+}
+
+/// Prints what is right and what is not; answers the exit status.
+pub fn doctor() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } fails { opentg.Failed } {
+    if !opentg.config.exists() { fail opentg.Failed { message: NOT_SET_UP } }
+    let config = opentg.config.load()?
+    let checks: Vec<Check> = []
+    checks.push(Check { ok: true, what: "Session kept in ${opentg.store.open(config.store).where_()}", fix: "" })
+    let status: Option<str> = match try opentg.rpc.ask("status", false) {
+        .Ok(s) => .Some(s.clone()),
+        .Err(_) => .None,
+    }
+    let running = if status is .Some(s) { s.clone() } else { "Daemon running and logged in" }
+    checks.push(Check { ok: status.is_some(), what: running, fix: "`opentg setup` logs in; any command starts the daemon" })
+
+    let policy = if status.is_some() { opentg.rpc.ask("policy", false) ?? "" } else { "" }
+    let shown = if policy == "dialog" {
+        "${policy_text(policy)} (${config.window})"
+    } else if policy == "agent" || policy == "draft" || policy == "readonly" {
+        policy_text(policy)
+    } else {
+        "shown once the daemon runs"
+    }
+    checks.push(Check { ok: true, what: "Writes: $shown", fix: "" })
+    let transcriber: Option<str> = if config.transcribe is .Some(t) {
+        .Some(t.clone())
+    } else if std.sys.which("hex", .BinaryOnly).is_some() {
+        .Some("hex transcribe")
+    } else {
+        .None
+    }
+    let heard = if transcriber is .Some(t) { "Transcription with `$t`" } else { "No speech-to-text command for voice messages" }
+    checks.push(Check { ok: transcriber.is_some(), what: heard, fix: "set \"transcribe\" in ${opentg.paths.config()} to a speech-to-text command" })
+
+    for agent in opentg.agents.chosen(config.agents, opentg.agents.all(opentg.paths.user_home(), "omp")) {
+        let missing = agent.missing()?
+        checks.push(Check {
+            ok: missing.is_empty(),
+            what: "${agent.name} ${agent.does}",
+            fix: "`opentg setup` wires it (${std.text.join(missing, ", ")})",
+        })
+    }
+
+    let failed = false
+    for c in checks {
+        if c.ok {
+            opentg.term.say("✓ ${c.what}")
+        } else {
+            opentg.term.say("✗ ${c.what}\n    ${c.fix}")
+            failed = true
+        }
+    }
+    if failed { 1 } else { 0 }
+}
+
+struct Flags {
+    store: Option<str>,
+    vault: Option<str>,
+    item: Option<str>,
+    account: Option<str>,
+    writes: Option<str>,
+    window: Option<str>,
+    agents: Option<str>,
+    phone: bool,
+}
+
+fn flags(argv: [str]) -> Flags fails { opentg.Failed } {
+    let got = opentg.args.split(
+        [
+            opentg.args.Opt { name: "store" },
+            opentg.args.Opt { name: "vault" },
+            opentg.args.Opt { name: "item" },
+            opentg.args.Opt { name: "account" },
+            opentg.args.Opt { name: "writes" },
+            opentg.args.Opt { name: "window" },
+            opentg.args.Opt { name: "agents" },
+            opentg.args.Opt { name: "phone", valued: false },
+        ],
+        argv,
+    )?
+    Flags {
+        store: opentg.args.last(got, "store"),
+        vault: opentg.args.last(got, "vault"),
+        item: opentg.args.last(got, "item"),
+        account: opentg.args.last(got, "account"),
+        writes: opentg.args.last(got, "writes"),
+        window: opentg.args.last(got, "window"),
+        agents: opentg.args.last(got, "agents"),
+        phone: opentg.args.last(got, "phone").is_some(),
+    }
+}
+
+pub fn setup(argv: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Tty, std.tasks.Tasks } fails { opentg.Failed } {
+    let flags = flags(argv)?
+    let home = opentg.paths.user_home()
+    // Before anything is done: a typo here must not leave a setup half made.
+    let wiring: Option<Vec<opentg.agents.Agent>> = if flags.agents is .Some(list) {
+        .Some(opentg.agents.named(list, opentg.agents.all(home, "omp"))?)
+    } else {
+        .None
+    }
+    if flags.writes is .Some(w) && !(w == "dialog" || w == "agent" || w == "draft" || w == "readonly") {
+        fail opentg.Failed { message: "--writes takes dialog, agent, draft or readonly, not \"$w\"." }
+    }
+    if flags.window is .Some(w) && !(w == "slip" || w == "chat" || w == "corner") {
+        fail opentg.Failed { message: "--window takes slip, chat or corner, not \"$w\"." }
+    }
+    let existing: Option<opentg.config.Config> = if opentg.config.exists() { .Some(opentg.config.load()?) } else { .None }
+    let picked: Option<Vec<str>> = if wiring is .Some(list) {
+        let ids: Vec<str> = []
+        for a in list {
+            ids.push(a.id.clone())
+        }
+        .Some(move ids)
+    } else if existing is .Some(c) {
+        c.agents.clone()
+    } else {
+        .None
+    }
+    let kept: Option<opentg.config.StoreConfig> = if flags.store.is_none() && existing is .Some(c) { .Some(c.store.clone()) } else { .None }
+    let store: opentg.config.StoreConfig = if kept is .Some(s) {
+        s.clone()
+    } else {
+        pick_store(flags.store, flags.vault, flags.item, flags.account)?
+    }
+    let secrets = opentg.store.open(store)
+    let saved = secrets.read()?
+    // A new store takes the session along, so the login is not asked again; the old one forgets it once the new holds it.
+    let from: Option<opentg.config.StoreConfig> = .None
+    if existing is .Some(c) && saved.session == "" {
+        let previous = opentg.store.open(c.store)
+        if previous.where_() != secrets.where_() {
+            let read = try previous.read()
+            match read {
+                .Ok(old) => if old.api_id != 0 && old.api_hash != "" && old.session != "" {
+                    saved = old.clone()
+                    from = .Some(c.store.clone())
+                },
+                .Err(e) => opentg.term.say("Could not read ${previous.where_()} (${e.message}): logging in again."),
+            }
+        }
+    }
+    // A store without a policy keeps a stricter one of a config from before 0.3.1; one with a session, else dialog.
+    let current = if saved.writes != "" { saved.writes.clone() } else { opentg.config.legacy_writes()? }
+    if current == "" && saved.session != "" { current = "dialog" }
+    let writes: str = if flags.writes is .Some(w) {
+        w.clone()
+    } else if current != "" {
+        current.clone()
+    } else if opentg.term.tty() {
+        pick_writes()
+    } else {
+        "dialog"
+    }
+    let window: str = if flags.window is .Some(w) {
+        w.clone()
+    } else if existing is .Some(c) {
+        c.window.clone()
+    } else if writes == "dialog" && opentg.term.tty() {
+        pick_window()
+    } else {
+        "slip"
+    }
+    if current != "" && looseness(writes) > looseness(current) { loosen(current, writes, window)? }
+
+    let config = opentg.config.Config {
+        store: store.clone(),
+        window: move window,
+        transcribe: if existing is .Some(c) { c.transcribe.clone() } else { .None },
+        agents: picked.clone(),
+    }
+    if saved.session == "" {
+        opentg.config.save(config)?
+        login(flags.phone, secrets, writes)?
+    } else {
+        if from.is_some() || writes != saved.writes {
+            if saved.api_id == 0 || saved.api_hash == "" {
+                fail opentg.Failed { message: "The saved session has no api_id: run `opentg auth logout`, then `opentg setup`." }
+            }
+            secrets.save(opentg.store.Secrets { api_id: saved.api_id, api_hash: saved.api_hash.clone(), session: saved.session.clone(), writes: writes.clone() })?
+            // The daemon reads the policy and the store when it starts: the one running has the old ones.
+            let _ = try opentg.rpc.ask("stop", false)
+        }
+        if from.is_some() {
+            if secrets.read()?.session != saved.session {
+                fail opentg.Failed { message: "The session did not reach ${secrets.where_()}: it stays where it was." }
+            }
+            opentg.term.say("The session moved to ${secrets.where_()}.")
+        }
+        opentg.config.save(config)?
+        if from is .Some(old_kind) {
+            let old = opentg.store.open(old_kind)
+            if (try old.forget()) is .Err(e) {
+                opentg.term.say("The session is still in ${old.where_()} too (${e.message}): remove it there by hand.")
+            }
+        }
+    }
+
+    let wired = if wiring is .Some(list) { list.clone() } else { opentg.agents.chosen(picked, opentg.agents.all(home, "omp")) }
+    for agent in wired {
+        agent.install()?
+        opentg.term.say("${agent.name} now ${agent.does}.")
+    }
+
+    // The first call starts the daemon, which reads the session from where it is kept.
+    let _ = opentg.rpc.ask("status", true)?
+    doctor()?
+}

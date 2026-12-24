@@ -1,0 +1,5 @@
+Package {
+    name: "opentg"
+    version: "0.8.0"
+    entry: "opentg.cli.main"
+}

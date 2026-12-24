@@ -1,0 +1,324 @@
+// The requests the commands make, and what they need from the answers.
+namespace opentg.requests
+
+pub fn failed(message: str) -> opentg.Failed { opentg.Failed { message: message.clone() } }
+
+pub fn peer(id: i64) -> opentg.tg.Peer needs { opentg.tg.Tg } fails { opentg.Failed } {
+    let .Some(p) = opentg.tg.Tg.peer(id) else { fail failed("No chat $id: `opentg chats --query <name>` finds a chat and its id.") }
+    if p.min { fail failed("Telegram gives no way to open chat $id from here: open it once in a Telegram app, then `opentg daemon stop`.") }
+    p
+}
+
+pub fn input(id: i64) -> opentg.tl.Value needs { opentg.tg.Tg } fails { opentg.Failed } { opentg.tg.input_peer(peer(id)?) }
+
+pub fn call(name: str, move fields: Vec<opentg.tl.Field>) -> opentg.tl.Value needs { opentg.tg.Tg } fails { opentg.Failed } {
+    opentg.tg.Tg.invoke(0, opentg.tl.obj(name, fields))?
+}
+
+pub fn numbers(ids: [i64]) -> opentg.tl.Value {
+    let out: Vec<opentg.tl.Value> = []
+    for id in ids { out.push(.Int(id)) }
+    .List(out)
+}
+
+/// The messages of an answer, without the empty ones that stand for ids that do not exist.
+priv fn messages(v: opentg.tl.Value) -> Vec<opentg.tl.Value> {
+    let out: Vec<opentg.tl.Value> = []
+    for m in v.list("messages") { if !m.is("messageEmpty") { out.push(m.clone()) } }
+    out
+}
+
+@derive(Copy)
+pub struct Page { limit: u64, before: i64 = 0, shift: i64 = 0, after: i64 = 0 }
+
+/// Newest first.
+pub fn history(chat: i64, p: Page) -> Vec<opentg.tl.Value> needs { opentg.tg.Tg } fails { opentg.Failed } {
+    messages(call("messages.getHistory", [
+        opentg.tl.f("peer", input(chat)?), opentg.tl.int("offset_id", p.before), opentg.tl.int("offset_date", 0), opentg.tl.int("add_offset", p.shift),
+        opentg.tl.int("limit", p.limit.to_i64()), opentg.tl.int("max_id", 0), opentg.tl.int("min_id", p.after), opentg.tl.int("hash", 0),
+    ])?)
+}
+
+pub struct Search { query: str = "", topic: i64 = 0, from: i64 = 0, since: i64 = 0, until: i64 = 0 }
+
+pub fn search(chat: i64, q: Search, p: Page) -> Vec<opentg.tl.Value> needs { opentg.tg.Tg } fails { opentg.Failed } {
+    let all: Vec<opentg.tl.Field> = [
+        opentg.tl.f("peer", input(chat)?), opentg.tl.text("q", q.query), opentg.tl.f("filter", opentg.tl.unit("inputMessagesFilterEmpty")),
+        opentg.tl.int("min_date", q.since), opentg.tl.int("max_date", q.until), opentg.tl.int("offset_id", p.before), opentg.tl.int("add_offset", p.shift),
+        opentg.tl.int("limit", p.limit.to_i64()), opentg.tl.int("max_id", 0), opentg.tl.int("min_id", 0), opentg.tl.int("hash", 0),
+    ]
+    if q.from != 0 { all.push(opentg.tl.f("from_id", input(q.from)?)) }
+    if q.topic != 0 { all.push(opentg.tl.int("top_msg_id", q.topic)) }
+    messages(call("messages.search", all)?)
+}
+
+pub fn search_everywhere(q: Search, limit: u64) -> Vec<opentg.tl.Value> needs { opentg.tg.Tg } fails { opentg.Failed } {
+    messages(call("messages.searchGlobal", [
+        opentg.tl.text("q", q.query), opentg.tl.f("filter", opentg.tl.unit("inputMessagesFilterEmpty")),
+        opentg.tl.int("min_date", q.since), opentg.tl.int("max_date", q.until), opentg.tl.int("offset_rate", 0),
+        opentg.tl.f("offset_peer", opentg.tl.unit("inputPeerEmpty")), opentg.tl.int("offset_id", 0), opentg.tl.int("limit", limit.to_i64()),
+    ])?)
+}
+
+/// The messages with these ids in this chat, in their order; nothing for one that is not there. In private chats
+/// and basic groups ids are global, so one that belongs to another chat counts as missing.
+pub fn by_id(chat: i64, ids: [i64], scheduled: bool) -> Vec<Option<opentg.tl.Value>> needs { opentg.tg.Tg } fails { opentg.Failed } {
+    let p = peer(chat)?
+    let answer = if scheduled {
+        call("messages.getScheduledMessages", [opentg.tl.f("peer", opentg.tg.input_peer(p)), opentg.tl.f("id", numbers(ids))])?
+    } else {
+        let wanted: Vec<opentg.tl.Value> = []
+        for id in ids { wanted.push(opentg.tl.obj("inputMessageID", [opentg.tl.int("id", id)])) }
+        if opentg.tg.is_channel(chat) {
+            call("channels.getMessages", [opentg.tl.f("channel", opentg.tg.input_channel(p)), opentg.tl.f("id", .List(wanted))])?
+        } else {
+            call("messages.getMessages", [opentg.tl.f("id", .List(wanted))])?
+        }
+    }
+    let found = messages(answer)
+    let out: Vec<Option<opentg.tl.Value>> = []
+    for id in ids {
+        let hit: Option<opentg.tl.Value> = .None
+        for m in found { if m.num("id") == id && opentg.chat.chat_of(m) == chat { hit = .Some(m.clone()) } }
+        out.push(hit)
+    }
+    out
+}
+
+pub fn scheduled(chat: i64) -> Vec<opentg.tl.Value> needs { opentg.tg.Tg } fails { opentg.Failed } {
+    messages(call("messages.getScheduledHistory", [opentg.tl.f("peer", input(chat)?), opentg.tl.int("hash", 0)])?)
+}
+
+/// Goes through the chats, the most recent first, until `visit` says stop, `limit` is reached or they end.
+pub fn each_dialog(archived: bool, limit: u64, visit: |opentg.chat.Dialog| -> bool) needs { opentg.tg.Tg } fails { opentg.Failed } {
+    let seen: Set<i64> = Set.new()
+    let (date, id): (i64, i64) = (0, 0)
+    let from = opentg.tl.unit("inputPeerEmpty")
+    while seen.len() < limit {
+        let left = limit - seen.len()
+        let fields: Vec<opentg.tl.Field> = [
+            opentg.tl.int("offset_date", date), opentg.tl.int("offset_id", id), opentg.tl.f("offset_peer", from.clone()),
+            opentg.tl.int("limit", (if left < 100 { left } else { 100 }).to_i64()), opentg.tl.int("hash", 0),
+        ]
+        if !archived { fields.push(opentg.tl.int("folder_id", 0)) }
+        let page = opentg.chat.parse_dialogs(call("messages.getDialogs", fields)?)
+        let fresh = false
+        for d in page {
+            from = opentg.tg.input_peer(d.peer)
+            id = d.raw.num("top_message")
+            if d.last is .Some(m) { date = m.num("date") }
+            if !archived && d.raw.num("folder_id") == 1 { continue }
+            if seen.len() >= limit || !seen.insert(d.peer.id) { continue }
+            fresh = true
+            if !visit(d) { return }
+        }
+        // The list is over when a page brings nothing new.
+        if !fresh { return }
+    }
+}
+
+pub fn dialog(chat: i64) -> Option<opentg.chat.Dialog> needs { opentg.tg.Tg } fails { opentg.Failed } {
+    let one = opentg.tl.obj("inputDialogPeer", [opentg.tl.f("peer", input(chat)?)])
+    let all = opentg.chat.parse_dialogs(call("messages.getPeerDialogs", [opentg.tl.f("peers", .List([one]))])?)
+    for d in all { return .Some(d.clone()) }
+    .None
+}
+
+pub struct Topic { raw: opentg.tl.Value, last: Option<opentg.tl.Value> }
+
+priv fn topics_in(v: opentg.tl.Value) -> Vec<Topic> {
+    let out: Vec<Topic> = []
+    for t in v.list("topics") {
+        if !t.is("forumTopic") { continue }
+        let last: Option<opentg.tl.Value> = .None
+        for m in v.list("messages") { if m.num("id") == t.num("top_message") && !m.is("messageEmpty") { last = .Some(m.clone()) } }
+        out.push(Topic { raw: t.clone(), last })
+    }
+    out
+}
+
+pub fn topics(chat: i64, query: str, limit: u64) -> Vec<Topic> needs { opentg.tg.Tg } fails { opentg.Failed } {
+    let fields: Vec<opentg.tl.Field> = [
+        opentg.tl.f("peer", input(chat)?), opentg.tl.int("offset_date", 0), opentg.tl.int("offset_id", 0),
+        opentg.tl.int("offset_topic", 0), opentg.tl.int("limit", limit.to_i64()),
+    ]
+    if !query.is_empty() { fields.push(opentg.tl.text("q", query)) }
+    topics_in(call("messages.getForumTopics", fields)?)
+}
+
+pub fn topic(chat: i64, id: i64) -> Option<Topic> needs { opentg.tg.Tg } fails { opentg.Failed } {
+    let all = topics_in(call("messages.getForumTopicsByID", [opentg.tl.f("peer", input(chat)?), opentg.tl.f("topics", numbers([id]))])?)
+    for t in all { if t.raw.num("id") == id { return .Some(t.clone()) } }
+    .None
+}
+
+// ---- writes
+
+pub fn random_id() -> i64 needs { std.sys.Random } fails { opentg.Failed } {
+    match try opentg.mt.number() { .Ok(n) => n, .Err(_) => fail failed("The system gives no random numbers.") }
+}
+
+/// Text with its formatting, as Telegram takes it.
+pub struct Body { text: str, entities: Vec<opentg.tl.Value> }
+
+pub fn body(text: str, markdown: bool) -> Body needs { opentg.tg.Tg } {
+    if !markdown { return Body { text: text.clone(), entities: [] } }
+    let parsed = opentg.md.parse(text)
+    // Telegram trims the text it gets: trimmed here, the formatting still falls on the right words.
+    let keep = false
+    for e in parsed.entities { if e.kind == "messageEntityPre" && e.offset == 0 { keep = true } }
+    let core = opentg.text.trim(parsed.text)
+    let start = parsed.text.find(core) ?? 0
+    let end = start + core.len()
+    if keep { start = 0 }
+    let trimmed = parsed.text[start..end].clone()
+    let cut = opentg.text.utf16_len(parsed.text[..start]).to_i64()
+    let total = opentg.text.utf16_len(trimmed).to_i64()
+    let out: Vec<opentg.tl.Value> = []
+    for e in parsed.entities {
+        let from = if e.offset > cut { e.offset - cut } else { 0 }
+        let to = std.num.min(e.offset + e.length - cut, total)
+        if to <= from { continue }
+        let fields: Vec<opentg.tl.Field> = [opentg.tl.int("offset", from), opentg.tl.int("length", to - from)]
+        let kind = e.kind.clone()
+        if kind == "messageEntityTextUrl" { fields.push(opentg.tl.text("url", e.url)) }
+        if kind == "messageEntityPre" { fields.push(opentg.tl.text("language", e.lang)) }
+        if kind == "messageEntityCustomEmoji" { fields.push(opentg.tl.int("document_id", parameter(e.url, "id="))) }
+        if kind == "messageEntityFormattedDate" { 
+            fields.push(opentg.tl.int("date", parameter(e.url, "unix=")))
+            let at = e.url.find("&format=") ?? e.url.len()
+            for (letter, flag) in [("r", "relative"), ("t", "short_time"), ("T", "long_time"), ("d", "short_date"), ("D", "long_date"), ("w", "day_of_week")] {
+                if at + 8 < e.url.len() { if e.url[at + 8..].contains(letter) { fields.push(opentg.tl.yes(flag, true)) } }
+            }
+        }
+        if kind == "messageEntityMentionName" || kind == "inputMessageEntityMentionName" {
+            let .Some(p) = opentg.tg.Tg.peer(parameter(e.url, "id=")) else { continue }
+            kind = "inputMessageEntityMentionName"
+            fields.push(opentg.tl.f("user_id", if p.myself { opentg.tl.unit("inputUserSelf") } else {
+                opentg.tl.obj("inputUser", [opentg.tl.int("user_id", p.id), opentg.tl.int("access_hash", p.hash)])
+            }))
+        }
+        out.push(opentg.tl.obj(kind, fields))
+    }
+    Body { text: trimmed, entities: out }
+}
+
+/// The digits after `name` in an address.
+priv fn parameter(url: str, name: str) -> i64 {
+    let .Some(at) = (try url.find(name)).ok() else { return 0 }
+    let n: i64 = 0
+    for i in at + name.len()..url.len() {
+        let b = url.byte(i)
+        if b < '0' || b > '9' || n > 900_000_000_000_000_000 { break }
+        n = n * 10 + (b - '0').to_i64()
+    }
+    n
+}
+
+@derive(Copy)
+pub struct Delivery { chat: i64, reply: i64 = 0, topic: i64 = 0, silent: bool = false, schedule: i64 = 0 }
+
+priv fn delivery(d: Delivery) -> Vec<opentg.tl.Field> needs { opentg.tg.Tg } fails { opentg.Failed } {
+    let out: Vec<opentg.tl.Field> = [opentg.tl.f("peer", input(d.chat)?), opentg.tl.yes("silent", d.silent)]
+    if d.schedule != 0 { out.push(opentg.tl.int("schedule_date", d.schedule)) }
+    if d.reply != 0 || d.topic != 0 {
+        let to: Vec<opentg.tl.Field> = [opentg.tl.int("reply_to_msg_id", if d.reply != 0 { d.reply } else { d.topic })]
+        if d.topic != 0 { to.push(opentg.tl.int("top_msg_id", d.topic)) }
+        out.push(opentg.tl.f("reply_to", opentg.tl.obj("inputReplyToMessage", to)))
+    }
+    out
+}
+
+priv fn worded(mut fields: Vec<opentg.tl.Field>, b: Body) {
+    fields.push(opentg.tl.text("message", b.text))
+    if !b.entities.is_empty() { fields.push(opentg.tl.f("entities", .List(b.entities.clone()))) }
+}
+
+/// The ids of the messages an answer says are new.
+priv fn made(v: opentg.tl.Value) -> Vec<i64> fails { opentg.Failed } {
+    if v.is("updateShortSentMessage") { return [v.num("id")] }
+    let out: Vec<i64> = []
+    for u in v.list("updates") {
+        if u.is("updateNewMessage") || u.is("updateNewChannelMessage") || u.is("updateNewScheduledMessage") {
+            if u.at("message") is .Some(m) { out.push(m.num("id")) }
+        }
+    }
+    if out.is_empty() { fail failed("Telegram took it but did not say which message it made: look in the chat before trying again.") }
+    out
+}
+
+pub fn send_text(d: Delivery, b: Body) -> Vec<i64> needs { opentg.tg.Tg, std.sys.Random } fails { opentg.Failed } {
+    let fields = delivery(d)?
+    worded(mut fields, b)
+    fields.push(opentg.tl.int("random_id", random_id()?))
+    made(call("messages.sendMessage", fields)?)?
+}
+
+/// Sends files, several as one album; the text goes with the first.
+pub fn send_files(d: Delivery, b: Body, files: Vec<opentg.files.Pinned>, uncompressed: bool) -> Vec<i64> needs { opentg.tg.Tg, std.sys.Random } fails { opentg.Failed } {
+    if files.len() == 1 {
+        let media = opentg.files.upload(files[0], uncompressed)?
+        let fields = delivery(d)?
+        worded(mut fields, b)
+        fields.push(opentg.tl.f("media", media))
+        fields.push(opentg.tl.int("random_id", random_id()?))
+        return made(call("messages.sendMedia", fields)?)?
+    }
+    let album: Vec<opentg.tl.Value> = []
+    for file in files {
+        // In an album every file must be on Telegram's side first.
+        let there = call("messages.uploadMedia", [opentg.tl.f("peer", input(d.chat)?), opentg.tl.f("media", opentg.files.upload(file, uncompressed)?)])?
+        let one: Vec<opentg.tl.Field> = [opentg.tl.f("media", opentg.files.again(there)?), opentg.tl.int("random_id", random_id()?)]
+        if album.is_empty() { worded(mut one, b) } else { one.push(opentg.tl.text("message", "")) }
+        album.push(opentg.tl.obj("inputSingleMedia", one))
+    }
+    let fields = delivery(d)?
+    fields.push(opentg.tl.f("multi_media", .List(album)))
+    made(call("messages.sendMultiMedia", fields)?)?
+}
+
+pub fn save_draft(chat: i64, text: str, reply: i64) needs { opentg.tg.Tg } fails { opentg.Failed } {
+    let fields: Vec<opentg.tl.Field> = [opentg.tl.f("peer", input(chat)?), opentg.tl.text("message", text)]
+    if reply != 0 { fields.push(opentg.tl.f("reply_to", opentg.tl.obj("inputReplyToMessage", [opentg.tl.int("reply_to_msg_id", reply)]))) }
+    let _ = call("messages.saveDraft", fields)?
+}
+
+pub fn edit(chat: i64, id: i64, b: Body) needs { opentg.tg.Tg } fails { opentg.Failed } {
+    let fields: Vec<opentg.tl.Field> = [opentg.tl.f("peer", input(chat)?), opentg.tl.int("id", id)]
+    worded(mut fields, b)
+    let _ = call("messages.editMessage", fields)?
+}
+
+pub fn delete(chat: i64, ids: [i64]) needs { opentg.tg.Tg } fails { opentg.Failed } {
+    let _ = if opentg.tg.is_channel(chat) {
+        call("channels.deleteMessages", [opentg.tl.f("channel", opentg.tg.input_channel(peer(chat)?)), opentg.tl.f("id", numbers(ids))])?
+    } else {
+        call("messages.deleteMessages", [opentg.tl.yes("revoke", true), opentg.tl.f("id", numbers(ids))])?
+    }
+}
+
+pub fn unschedule(chat: i64, ids: [i64]) needs { opentg.tg.Tg } fails { opentg.Failed } {
+    let _ = call("messages.deleteScheduledMessages", [opentg.tl.f("peer", input(chat)?), opentg.tl.f("id", numbers(ids))])?
+}
+
+pub fn forward(from: i64, to: i64, ids: [i64]) -> Vec<i64> needs { opentg.tg.Tg, std.sys.Random } fails { opentg.Failed } {
+    let random: Vec<i64> = []
+    for _ in ids { random.push(random_id()?) }
+    made(call("messages.forwardMessages", [
+        opentg.tl.f("from_peer", input(from)?), opentg.tl.f("to_peer", input(to)?), opentg.tl.f("id", numbers(ids)), opentg.tl.f("random_id", numbers(random)),
+    ])?)?
+}
+
+pub fn react(chat: i64, id: i64, emoji: str) needs { opentg.tg.Tg } fails { opentg.Failed } {
+    let sign = if emoji.is_empty() { opentg.tl.unit("reactionEmpty") } else { opentg.tl.obj("reactionEmoji", [opentg.tl.text("emoticon", emoji)]) }
+    let _ = call("messages.sendReaction", [opentg.tl.f("peer", input(chat)?), opentg.tl.int("msg_id", id), opentg.tl.f("reaction", .List([sign]))])?
+}
+
+pub fn mark_read(chat: i64) needs { opentg.tg.Tg } fails { opentg.Failed } {
+    let _ = call("messages.readMentions", [opentg.tl.f("peer", input(chat)?)])?
+    let _ = if opentg.tg.is_channel(chat) {
+        call("channels.readHistory", [opentg.tl.f("channel", opentg.tg.input_channel(peer(chat)?)), opentg.tl.int("max_id", 0)])?
+    } else {
+        call("messages.readHistory", [opentg.tl.f("peer", input(chat)?), opentg.tl.int("max_id", 0)])?
+    }
+}

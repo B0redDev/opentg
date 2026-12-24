@@ -1,0 +1,475 @@
+namespace opentg.agents
+
+@derive(Copy, Eq)
+pub enum Kind {
+    Omp,
+    Claude,
+    Codex,
+    /// Runs opentg's MCP server from a JSON config of its own.
+    McpClient,
+}
+
+pub struct Agent {
+    /// What `--agents` calls it.
+    id: str,
+    name: str,
+    /// What a wired agent does, after its name: "… asks you before every write".
+    does: str,
+    kind: Kind,
+    /// The user's home folder.
+    home: str,
+    /// The `omp` program.
+    omp: str,
+    /// Where an MCP client keeps its config, and that file.
+    dir: str = "",
+    file: str = "",
+}
+
+struct Shipped {
+    path: str,
+    content: str,
+}
+
+/// The commands an agent may run only after the user said yes.
+pub fn gated() -> Vec<str> {
+    let out: Vec<str> = []
+    for t in opentg.tools.all() {
+        if t.write && !t.unprompted { out.push(opentg.tools.command_of(t.name)) }
+    }
+    out
+}
+
+const ASKS: str = "asks you before every write, and has the opentg skill"
+const SERVES: str = "runs opentg's MCP server; opentg shows its writes in its window"
+
+fn mcp_client(id: str, name: str, home: str, dir: str, file: str) -> Agent {
+    let at = std.path.join(home, dir)
+    Agent {
+        id: id.clone(),
+        name: name.clone(),
+        does: SERVES,
+        kind: .McpClient,
+        home: home.clone(),
+        omp: "",
+        file: std.path.join(at, file),
+        dir: at,
+    }
+}
+
+/// Every agent opentg knows, under `home`, with `omp` as the omp program.
+pub fn all(home: str, omp: str) -> Vec<Agent> {
+    [
+        Agent { id: "omp", name: "omp", does: ASKS, kind: .Omp, home: home.clone(), omp: omp.clone() },
+        Agent { id: "claude", name: "Claude Code", does: ASKS, kind: .Claude, home: home.clone(), omp: "" },
+        Agent { id: "codex", name: "Codex", does: ASKS, kind: .Codex, home: home.clone(), omp: "" },
+        mcp_client("claude-desktop", "Claude Desktop", home, ".config/Claude", "claude_desktop_config.json"),
+        mcp_client("cursor", "Cursor", home, ".cursor", "mcp.json"),
+    ]
+}
+
+pub fn Agent.found(a: Agent) -> bool needs { std.sys.Env, std.sys.Fs } {
+    match a.kind {
+        .Omp => std.sys.which("omp", .BinaryOnly).is_some(),
+        .Claude => std.sys.which("claude", .BinaryOnly).is_some(),
+        .Codex => std.sys.which("codex", .BinaryOnly).is_some(),
+        .McpClient => std.sys.Fs.exists(a.dir) ?? false,
+    }
+}
+
+/// Makes the agent ask before every gated command, and teaches it the CLI.
+pub fn Agent.install(a: Agent) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { opentg.Failed } {
+    match a.kind {
+        .Omp => install_omp(a)?,
+        .Claude => install_claude(a)?,
+        .Codex => install_codex(a)?,
+        .McpClient => install_mcp(a)?,
+    }
+}
+
+/// What `install` would still have to do; empty when the agent is wired.
+pub fn Agent.missing(a: Agent) -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { opentg.Failed } {
+    match a.kind {
+        .Omp => {
+            let out = stale_paths(shipped(a))
+            let rules = omp_rules(a)?
+            if !rules.absent.is_empty() { out.push("approval rules in bash.patterns") }
+            if rules.shadowed { out.push("an allow rule in bash.patterns comes before them") }
+            out
+        },
+        .Claude => {
+            let out = stale_paths(shipped(a))
+            let settings = claude_settings(a)
+            let (_, absent) = claude_rules(a)?
+            if !absent.is_empty() { out.push("ask rules in $settings") }
+            out
+        },
+        .Codex => {
+            let out = stale_paths(shipped(a))
+            let rules = codex_rules(a)
+            let (_, absent) = codex_absent(a)?
+            if !absent.is_empty() { out.push("prompt rules in $rules") }
+            out
+        },
+        .McpClient => if wired(a)? { [] } else { ["a \"telegram\" server in ${a.file}"] },
+    }
+}
+
+/// The agents a `--agents` list names: exact ids, or `none` alone.
+pub fn named(list: str, all: Vec<Agent>) -> Vec<Agent> fails { opentg.Failed } {
+    let ids: Vec<str> = []
+    for part in list.split(",") {
+        ids.push(std.text.lower(part.trim()))
+    }
+    let known = ""
+    for a in all {
+        if known != "" { known.push(", ") }
+        known.push(a.id)
+    }
+    let wrong = opentg.Failed { message: "--agents takes $known, or none alone; not \"$list\"." }
+    let none = false
+    for id in ids {
+        if id == "none" {
+            none = true
+        } else {
+            let found = false
+            for a in all {
+                if a.id == id { found = true }
+            }
+            if !found { fail wrong }
+        }
+    }
+    if none && ids.len() > 1 { fail wrong }
+    let out: Vec<Agent> = []
+    for a in all {
+        if ids.contains(a.id) { out.push(a.clone()) }
+    }
+    out
+}
+
+/// The agents a later setup wires and doctor checks: the ones picked with `--agents`, else every one; found only.
+pub fn chosen(ids: Option<Vec<str>>, all: Vec<Agent>) -> Vec<Agent> needs { std.sys.Env, std.sys.Fs } {
+    let out: Vec<Agent> = []
+    for a in all {
+        let picked = if ids is .Some(list) { list.contains(a.id) } else { true }
+        if picked && a.found() { out.push(a.clone()) }
+    }
+    out
+}
+
+fn shipped(a: Agent) -> Vec<Shipped> {
+    match a.kind {
+        .Omp => [
+            Shipped { path: std.path.join(a.home, ".omp/agent/extensions/opentg-approval.ts"), content: opentg.assets.OMP_APPROVAL },
+            Shipped { path: std.path.join(a.home, ".agents/skills/opentg/SKILL.md"), content: opentg.assets.SKILL },
+        ],
+        .Claude => [Shipped { path: std.path.join(a.home, ".claude/skills/opentg/SKILL.md"), content: opentg.assets.SKILL }],
+        .Codex => [Shipped { path: std.path.join(a.home, ".codex/skills/opentg/SKILL.md"), content: opentg.assets.SKILL }],
+        .McpClient => [],
+    }
+}
+
+fn read_or(path: str, fallback: str) -> str needs { std.sys.Fs } fails { opentg.Failed } {
+    if !(std.sys.Fs.exists(path) ?? false) { return fallback.clone() }
+    try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { path: at, kind } => fail opentg.Failed { message: "$at: ${std.sys.IoKind.message(kind)}" },
+        std.Malformed { .. } => fail opentg.Failed { message: "$path is not text." },
+    }
+}
+
+fn stale(file: Shipped) -> bool needs { std.sys.Fs } {
+    let read: Option<str> = try std.sys.Fs.read_text(file.path)
+    if read is .Some(text) { text != file.content } else { true }
+}
+
+fn stale_paths(files: Vec<Shipped>) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for f in files {
+        if stale(f) { out.push(f.path.clone()) }
+    }
+    out
+}
+
+/// Writes through what is there, a link included, as the user's own editor would.
+fn overwrite(path: str, content: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Truncate)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, content)?
+}
+
+fn backup(path: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let now = std.sys.Clock.wall().ns / 1_000_000
+    let kept = std.sys.Fs.read(path)?
+    overwrite("$path.$now.bak", kept)?
+}
+
+/// Writes a file the user may have edited, keeping what was there beside it.
+fn put(path: str, content: str) needs { std.sys.Fs, std.sys.Clock } fails { opentg.Failed } {
+    try {
+        if std.path.parent_view(path) is .Some(dir) { std.sys.Fs.make_dir_all(dir.clone())? }
+        if std.sys.Fs.exists(path)? { backup(path)? }
+        overwrite(path, content)?
+    } catch {
+        e => fail opentg.Failed.io(e),
+    }
+}
+
+fn place(files: Vec<Shipped>) needs { std.sys.Fs, std.sys.Clock } fails { opentg.Failed } {
+    for f in files {
+        if stale(f) { put(f.path, f.content)? }
+    }
+}
+
+fn parse_json(text: str, what: str) -> std.json.Value fails { opentg.Failed } {
+    try { std.json.Value.parse(text)? } catch { _ => fail opentg.Failed { message: "$what is not valid JSON." } }
+}
+
+// --- omp ---
+
+/// `omp config …`, which prints what it was asked and fails with its own message.
+fn omp_config(a: Agent, args: Vec<str>) -> str needs { std.sys.Process } fails { opentg.Failed } {
+    let what = args[0].clone()
+    let full: Vec<str> = ["config"]
+    for arg in args {
+        full.push(arg.clone())
+    }
+    let done = opentg.util.run(a.omp, full, .None)?
+    if !(done.status is .Code { code } && code == 0) {
+        let err = done.stderr.trim()
+        let said = if err != "" { "$err" } else { "${done.stdout.trim()}" }
+        fail opentg.Failed { message: "omp config $what: $said" }
+    }
+    done.stdout.clone()
+}
+
+/// The `value` list of a `bash.patterns` answer.
+fn patterns(setting: std.json.Value) -> Vec<std.json.Value> fails { opentg.Failed } {
+    let wrong = opentg.Failed { message: "omp config: bash.patterns is not a list of rules." }
+    let .Some(value) = setting.get_view("value") else { fail wrong }
+    let .List { items } = value else { fail wrong }
+    let out: Vec<std.json.Value> = []
+    for i in 0..items.len() {
+        if !items.get(i).is_object() { fail wrong }
+        out.push(items.get(i).clone())
+    }
+    out
+}
+
+fn text_of(rule: std.json.Value, key: str) -> str { opentg.util.str_of(rule, key) ?? "" }
+
+/// omp's own matching: `*` is the only wildcard, the whole command must match, and runs of spaces count as one.
+fn glob_matches(glob: str, command: str) -> bool {
+    let words: Vec<str> = []
+    for word in glob.trim().replace("\n", " ").replace("\t", " ").split(" ") {
+        if word != "" { words.push(word.clone()) }
+    }
+    let parts = std.text.join(words, " ").split("*")
+    if parts.len() == 1 { return command == parts[0] }
+    let last = parts.len() - 1
+    if !command.starts_with(parts[0]) { return false }
+    let at: u64 = parts[0].len()
+    for i in 1..last {
+        if parts[i] == "" { continue }
+        let found = try command.find_from(parts[i], at)
+        let .Ok(start) = found else { return false }
+        at = start + parts[i].len()
+    }
+    command.len() >= at + parts[last].len() && command.ends_with(parts[last])
+}
+
+/// Any rule that can match an opentg write, not only one written like ours (`opentg send --chat-id 42 *`, `*`).
+fn touches(rule: std.json.Value, verbs: Vec<str>) -> bool {
+    let .Some(glob) = opentg.util.str_of(rule, "match") else { return false }
+    if glob.contains("opentg") { return true }
+    for verb in verbs {
+        if glob_matches(glob, "opentg $verb --chat-id 1") { return true }
+    }
+    false
+}
+
+fn wanted_patterns(verbs: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for verb in verbs {
+        out.push("*opentg $verb*")
+    }
+    out
+}
+
+fn ours(rule: std.json.Value, wanted: Vec<str>) -> bool {
+    text_of(rule, "approval") == "prompt" && opentg.util.str_of(rule, "match").is_some() && wanted.contains(text_of(rule, "match"))
+}
+
+struct Rules {
+    absent: Vec<str>,
+    shadowed: bool,
+}
+
+fn omp_rules(a: Agent) -> Rules needs { std.sys.Process } fails { opentg.Failed } {
+    let verbs = gated()
+    let wanted = wanted_patterns(verbs)
+    let current = patterns(parse_json(omp_config(a, ["get", "bash.patterns", "--json"])?, "omp config get")?)?
+    let absent: Vec<str> = []
+    for glob in wanted {
+        let there = false
+        for rule in current {
+            if opentg.util.str_of(rule, "match").is_some() && text_of(rule, "match") == glob && text_of(rule, "approval") != "allow" {
+                there = true
+            }
+        }
+        if !there { absent.push(glob.clone()) }
+    }
+    // The first rule that matches a command decides: an allow rule ahead of ours lets the command through unasked.
+    let shadowed = false
+    for rule in current {
+        if ours(rule, wanted) { break }
+        if text_of(rule, "approval") == "allow" && touches(rule, verbs) { shadowed = true }
+    }
+    Rules { absent, shadowed }
+}
+
+fn install_omp(a: Agent) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { opentg.Failed } {
+    place(shipped(a))?
+    let rules = omp_rules(a)?
+    if rules.absent.is_empty() && !rules.shadowed { return }
+    let verbs = gated()
+    let wanted = wanted_patterns(verbs)
+    // `get` merges the rules of the folder it runs in: rewrite only the user's own (global) ones.
+    let listed = parse_json(omp_config(a, ["list", "--scope", "global", "--json"])?, "omp config list")?
+    if !listed.is_object() { fail opentg.Failed { message: "omp config list: not the settings opentg expects." } }
+    let global: Vec<std.json.Value> = if listed.get_view("bash.patterns") is .Some(found) { patterns(found)? } else { [] }
+    // A rule of the user's that denies an opentg write is stricter than ours: it stays in front.
+    let next: Vec<std.json.Value> = []
+    for rule in global {
+        if text_of(rule, "approval") == "deny" && touches(rule, verbs) { next.push(rule.clone()) }
+    }
+    let denied = next.len()
+    for glob in wanted {
+        let refused = false
+        for i in 0..denied {
+            if text_of(next[i], "match") == glob { refused = true }
+        }
+        if !refused {
+            let rule = std.json.object()
+            rule.push("match", .Str(glob.clone()))
+            rule.push("approval", .Str("prompt"))
+            next.push(rule.finish())
+        }
+    }
+    for rule in global {
+        if !ours(rule, wanted) && !(text_of(rule, "approval") == "deny" && touches(rule, verbs)) { next.push(rule.clone()) }
+    }
+    let dir = "${omp_config(a, ["path"])?.trim()}"
+    // omp reads config.yml, or config.yaml when there is no .yml.
+    for name in ["config.yml", "config.yaml"] {
+        let settings = std.path.join(dir, name)
+        if std.sys.Fs.exists(settings) ?? false {
+            try { backup(settings)? } catch { e => fail opentg.Failed.io(e) }
+            break
+        }
+    }
+    let _ = omp_config(a, ["set", "bash.patterns", opentg.util.list(next).encode()])?
+}
+
+// --- Claude Code and Codex rank ask (prompt) over allow whatever the order, so only omp needs a shadowing check. ---
+
+fn claude_settings(a: Agent) -> str { std.path.join(a.home, ".claude/settings.json") }
+
+/// The settings as they are, and the ask rules they lack.
+fn claude_rules(a: Agent) -> (std.json.Value, Vec<str>) needs { std.sys.Fs } fails { opentg.Failed } {
+    let settings = claude_settings(a)
+    let current = parse_json(read_or(settings, "{}")?, settings)?
+    let wrong = opentg.Failed { message: "$settings: \"permissions.ask\" is not a list of rules." }
+    if !current.is_object() { fail wrong }
+    let asked: Vec<str> = []
+    if current.get_view("permissions") is .Some(permissions) {
+        if !permissions.is_object() { fail wrong }
+        if permissions.get_view("ask") is .Some(ask) {
+            let .List { items } = ask else { fail wrong }
+            for i in 0..items.len() {
+                let .Some(rule) = items.get(i).as_str_view() else { fail wrong }
+                asked.push(rule.to_owned())
+            }
+        }
+    }
+    let absent: Vec<str> = []
+    for verb in gated() {
+        let rule = "Bash(opentg $verb *)"
+        if !asked.contains(rule) { absent.push(move rule) }
+    }
+    (move current, move absent)
+}
+
+fn install_claude(a: Agent) needs { std.sys.Fs, std.sys.Clock } fails { opentg.Failed } {
+    place(shipped(a))?
+    let (current, absent) = claude_rules(a)?
+    if absent.is_empty() { return }
+    let permissions: std.json.Value = if current.get_view("permissions") is .Some(p) { p.to_owned() } else { std.json.object().finish() }
+    let ask: Vec<std.json.Value> = []
+    if permissions.get_view("ask") is .Some(old) && old is .List { items } {
+        for i in 0..items.len() {
+            ask.push(items.get(i).clone())
+        }
+    }
+    for rule in absent {
+        ask.push(.Str(rule.clone()))
+    }
+    let wider = opentg.util.with_member(permissions, "ask", opentg.util.list(ask))
+    put(claude_settings(a), opentg.util.pretty(opentg.util.with_member(current, "permissions", wider)))?
+}
+
+fn codex_rules(a: Agent) -> str { std.path.join(a.home, ".codex/rules/default.rules") }
+
+fn codex_absent(a: Agent) -> (str, Vec<str>) needs { std.sys.Fs } fails { opentg.Failed } {
+    let current = read_or(codex_rules(a), "")?
+    let absent: Vec<str> = []
+    for verb in gated() {
+        let rule = "prefix_rule(pattern=[\"opentg\", \"$verb\"], decision=\"prompt\")"
+        if !current.contains(rule) { absent.push(move rule) }
+    }
+    (move current, move absent)
+}
+
+fn install_codex(a: Agent) needs { std.sys.Fs, std.sys.Clock } fails { opentg.Failed } {
+    place(shipped(a))?
+    let (current, absent) = codex_absent(a)?
+    if absent.is_empty() { return }
+    let separator = if current != "" && !current.ends_with("\n") { "\n" } else { "" }
+    put(codex_rules(a), "$current$separator${std.text.join(absent, "\n")}\n")?
+}
+
+// --- MCP clients. The server is named `telegram`: omp's approval extension matches `mcp__telegram_`. ---
+
+fn servers(a: Agent) -> (std.json.Value, std.json.Value) needs { std.sys.Fs } fails { opentg.Failed } {
+    let current = parse_json(read_or(a.file, "{}")?, a.file)?
+    let wrong = opentg.Failed { message: "${a.file}: \"mcpServers\" is not an object." }
+    if !current.is_object() { fail wrong }
+    let list: std.json.Value = if current.get_view("mcpServers") is .Some(s) { s.to_owned() } else { std.json.object().finish() }
+    if !list.is_object() { fail wrong }
+    (move current, move list)
+}
+
+fn wired(a: Agent) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { opentg.Failed } {
+    let (_, list) = servers(a)?
+    let .Some(entry) = list.get_view("telegram") else { return false }
+    let .Some(command) = opentg.util.str_of(entry, "command") else { return false }
+    let .Some(args) = entry.get_view("args") else { return false }
+    let .Some(env) = entry.get_view("env") else { return false }
+    command == opentg.paths.launcher()?
+        && args.encode() == "[\"mcp\"]"
+        && (opentg.util.str_of(env, "OPENTG_HOME") ?? "") == opentg.paths.home()
+}
+
+fn install_mcp(a: Agent) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { opentg.Failed } {
+    if wired(a)? { return }
+    let (current, list) = servers(a)?
+    // A GUI app starts servers with a minimal PATH, where the daemon would not find `op`, and without the
+    // terminal's environment, so the profile travels in the entry.
+    let env = std.json.object()
+    env.push("PATH", .Str(std.sys.Env.var("PATH") ?? ""))
+    env.push("OPENTG_HOME", .Str(opentg.paths.home()))
+    let entry = std.json.object()
+    entry.push("command", .Str(opentg.paths.launcher()?))
+    entry.push("args", opentg.util.strings(["mcp"]))
+    entry.push("env", env.finish())
+    let next = opentg.util.with_member(list, "telegram", entry.finish())
+    put(a.file, opentg.util.pretty(opentg.util.with_member(current, "mcpServers", next)))?
+}

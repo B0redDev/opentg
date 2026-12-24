@@ -1,0 +1,192 @@
+// A Telegram made of canned answers. Every request and answer goes through the schema both ways, so a field that is
+// missing, misnamed or of the wrong kind fails the test.
+namespace opentg.fake
+
+pub const AT: i64 = 1796985000
+pub const MARIO: str = "Mario Rossi (@mariorossi)"
+
+pub shareable service Spy {
+    /// What the next requests with this name get; the last one given goes on answering.
+    fn reply(name: str, v: opentg.tl.Value)
+    /// The requests that were made, those that only read left out.
+    fn writes() -> Vec<opentg.tl.Value> from {}
+    fn sent(name: str) -> Vec<opentg.tl.Value> from {}
+    fn asked() -> Vec<opentg.approval.Approval> from {}
+    fn listening() -> i64
+}
+
+priv struct Reply { name: str, v: opentg.tl.Value, used: bool }
+
+priv struct State {
+    schema: opentg.tl.Schema, replies: Vec<Reply>, calls: Vec<opentg.tl.Value>, asked: Vec<opentg.approval.Approval>,
+    peers: Map<i64, opentg.tg.Peer>, ceiling: opentg.tg.Ceiling, listening: i64, arrivals: u64,
+}
+
+priv fn through(s: opentg.tl.Schema, v: opentg.tl.Value) -> opentg.tl.Value fails { opentg.Failed } {
+    if !(v is .Obj { .. }) { return v.clone() }
+    try {
+        let at = opentg.tl.Cursor { pos: 0 }
+        opentg.tl.decode(s, opentg.tl.encode(s, v)?, mut at)?
+    } catch { opentg.tl.Bad { message } => fail opentg.Failed { message: "SCHEMA: ${v.name()}: $message" } }
+}
+
+priv fn State.answer(mut s: State, query: opentg.tl.Value) -> opentg.tl.Value fails { opentg.Failed } {
+    s.calls.push(through(s.schema, query)?)
+    let found: Option<u64> = .None
+    for i in 0..s.replies.len() {
+        if s.replies[i].name != query.name() { continue }
+        found = .Some(i)
+        if !s.replies[i].used { break }
+    }
+    let .Some(i) = found else { fail opentg.Failed { message: "NO ANSWER for ${query.name()}" } }
+    s.replies[i].used = true
+    let v = s.replies[i].v.clone()
+    if v is .Str(e) { fail opentg.Failed { message: e.clone() } }
+    let out = through(s.schema, v)?
+    opentg.tg.remember(mut s.peers, out)
+    out
+}
+
+const READS: [str; 11] = ["messages.getHistory", "messages.search", "messages.searchGlobal", "messages.getMessages", "channels.getMessages", "messages.getPeerDialogs", "messages.getDialogs", "messages.getForumTopics", "messages.getForumTopicsByID", "messages.getScheduledMessages", "messages.getScheduledHistory"]
+
+pub layer Fake(writes: str, window: str, yes: bool): opentg.tg.Tg, Spy needs { std.sys.Clock } {
+    let state: Shared<Mutex<State>> = Shared.new_mutex(world())
+    fn invoke(_dc: i64, query: opentg.tl.Value) -> opentg.tl.Value fails { opentg.Failed } {
+        let got: Result<opentg.tl.Value, opentg.Failed> = Shared.with_mutex(state) { mut s => try s.answer(query) }
+        match move got { .Ok(v) => v, .Err(e) => fail e }
+    }
+    fn peer(id: i64) -> Option<opentg.tg.Peer> { Shared.with_mutex(state) { mut s => s.peers.get_cloned(id) } }
+    fn contacts() -> Vec<opentg.tg.Peer> fails { opentg.Failed } { [] }
+    fn settings() -> opentg.tg.Settings {
+        opentg.tg.Settings { me: "Owner", writes: writes.clone(), window: window.clone(), transcribe: "", downloads: "/downloads", log: "/writes.log", burst: 0 }
+    }
+    fn listen(on: bool) fails { opentg.Failed } { Shared.with_mutex(state) { mut s => s.listening += if on { 1 } else { -1 } } }
+    fn arrivals(_id: i64) -> u64 { Shared.with_mutex(state) { mut s => s.arrivals } }
+    fn pause(ns: u64) { std.time.sleep(std.time.nanos(ns)) }
+    fn ask(a: opentg.approval.Approval) -> bool fails { opentg.Failed } {
+        Shared.with_mutex(state) { mut s => s.asked.push(a.clone()) }
+        yes
+    }
+    fn reserve(n: u64) -> u64 fails { opentg.Failed } {
+        let now = std.sys.Clock.now()
+        let got: Result<u64, opentg.Failed> = Shared.with_mutex(state) { mut s => try s.ceiling.reserve(n, now) }
+        match move got { .Ok(v) => v, .Err(e) => fail e }
+    }
+    fn release(slot: u64) { Shared.with_mutex(state) { mut s => s.ceiling.release(slot) } }
+
+    fn reply(name: str, v: opentg.tl.Value) { Shared.with_mutex(state) { mut s => s.replies.push(Reply { name: name.clone(), v: v.clone(), used: false }) } }
+    fn writes() -> Vec<opentg.tl.Value> {
+        let all: Vec<opentg.tl.Value> = Shared.with_mutex(state) { mut s => s.calls.clone() }
+        all.retain { c => !std.slice.any(READS) { r => c.is(r) } }
+        all
+    }
+    fn sent(name: str) -> Vec<opentg.tl.Value> {
+        let all: Vec<opentg.tl.Value> = Shared.with_mutex(state) { mut s => s.calls.clone() }
+        all.retain { c => c.is(name) }
+        all
+    }
+    fn asked() -> Vec<opentg.approval.Approval> { Shared.with_mutex(state) { mut s => s.asked.clone() } }
+    fn listening() -> i64 { Shared.with_mutex(state) { mut s => s.listening } }
+}
+
+/// Mario, with the answers most tests need: he is the only chat, and a text goes out as #7.
+priv fn world() -> State {
+    let s = State {
+        schema: opentg.tl.Schema.load(), replies: [], calls: [], asked: [], peers: Map.new(), ceiling: opentg.tg.Ceiling.new(), listening: 0, arrivals: 0,
+    }
+    for u in [mario(), user(43, "Luigi Bianchi", ""), user(777000, "Telegram", ""), group(5, "Gruppo", false), group(9, "Test forum", true), channel(1, "Canale")] {
+        if opentg.tg.parse_peer(u) is .Some(p) { s.peers.insert(p.id, p.clone()) }
+    }
+    s
+}
+
+// ---- objects
+
+pub fn user(id: i64, name: str, username: str) -> opentg.tl.Value {
+    let fields: Vec<opentg.tl.Field> = [opentg.tl.int("id", id), opentg.tl.int("access_hash", id * 7), opentg.tl.text("first_name", name)]
+    if !username.is_empty() { fields.push(opentg.tl.text("username", username)) }
+    opentg.tl.obj("user", fields)
+}
+pub fn mario() -> opentg.tl.Value { user(42, "Mario Rossi", "mariorossi") }
+
+priv fn room(id: i64, title: str) -> Vec<opentg.tl.Field> {
+    [opentg.tl.int("id", id), opentg.tl.int("access_hash", id * 7), opentg.tl.text("title", title), opentg.tl.f("photo", opentg.tl.unit("chatPhotoEmpty")), opentg.tl.int("date", AT)]
+}
+/// A supergroup: its marked id is -100…id.
+pub fn group(id: i64, title: str, forum: bool) -> opentg.tl.Value {
+    let fields = room(id, title)
+    fields.push(opentg.tl.yes("megagroup", true))
+    fields.push(opentg.tl.yes("forum", forum))
+    opentg.tl.obj("channel", fields)
+}
+pub fn channel(id: i64, title: str) -> opentg.tl.Value {
+    let fields = room(id, title)
+    fields.push(opentg.tl.yes("broadcast", true))
+    opentg.tl.obj("channel", fields)
+}
+
+pub fn peer_of(chat: i64) -> opentg.tl.Value {
+    if chat > 0 { opentg.tl.obj("peerUser", [opentg.tl.int("user_id", chat)]) } else { opentg.tl.obj("peerChannel", [opentg.tl.int("channel_id", -1_000_000_000_000 - chat)]) }
+}
+
+/// A message of `chat`; what it carries besides goes in `more`.
+pub fn message(chat: i64, id: i64, text: str, move more: Vec<opentg.tl.Field>) -> opentg.tl.Value {
+    let fields: Vec<opentg.tl.Field> = [opentg.tl.int("id", id), opentg.tl.f("peer_id", peer_of(chat)), opentg.tl.text("message", text)]
+    let dated = false
+    for m in more { if m.key == "date" { dated = true } }
+    if !dated { fields.push(opentg.tl.int("date", AT)) }
+    if chat < 0 { fields.push(opentg.tl.f("from_id", peer_of(42))) }
+    fields.append_move(more)
+    opentg.tl.obj("message", fields)
+}
+pub fn said(id: i64, text: str) -> opentg.tl.Value { message(42, id, text, []) }
+pub fn mine(id: i64, text: str) -> opentg.tl.Value { message(42, id, text, [opentg.tl.yes("out", true)]) }
+
+pub fn page(move messages: Vec<opentg.tl.Value>) -> opentg.tl.Value {
+    opentg.tl.obj("messages.messages", [opentg.tl.f("messages", .List(messages)), opentg.tl.f("topics", .List([])), opentg.tl.f("chats", .List([])), opentg.tl.f("users", .List([mario()]))])
+}
+
+pub struct Row { chat: i64, unread: i64 = 0, mentions: i64 = 0, muted: bool = false, read_in: i64 = 0, read_out: i64 = 0, draft: str = "", last: Option<opentg.tl.Value> = Option<opentg.tl.Value>.None }
+
+pub fn dialogs(rows: Vec<Row>) -> opentg.tl.Value { listed("messages.dialogs", rows) }
+
+pub fn peer_dialog(r: Row) -> opentg.tl.Value {
+    let out = listed("messages.peerDialogs", [r.clone()])
+    if out is .Obj { fields, .. } {
+        let more = fields.clone()
+        more.push(opentg.tl.f("state", opentg.tl.obj("updates.state", [opentg.tl.int("pts", 1), opentg.tl.int("qts", 1), opentg.tl.int("date", AT), opentg.tl.int("seq", 1), opentg.tl.int("unread_count", 0)])))
+        return opentg.tl.obj("messages.peerDialogs", more)
+    }
+    out
+}
+
+priv fn listed(kind: str, rows: Vec<Row>) -> opentg.tl.Value {
+    let all: Vec<opentg.tl.Value> = []
+    let messages: Vec<opentg.tl.Value> = []
+    for r in rows {
+        let mute: Vec<opentg.tl.Field> = if r.muted { [opentg.tl.int("mute_until", 2147483647)] } else { [] }
+        let fields: Vec<opentg.tl.Field> = [
+            opentg.tl.f("peer", peer_of(r.chat)), opentg.tl.int("top_message", 1), opentg.tl.int("read_inbox_max_id", r.read_in), opentg.tl.int("read_outbox_max_id", r.read_out),
+            opentg.tl.int("unread_count", r.unread), opentg.tl.int("unread_mentions_count", r.mentions), opentg.tl.int("unread_reactions_count", 0), opentg.tl.int("unread_poll_votes_count", 0),
+            opentg.tl.f("notify_settings", opentg.tl.obj("peerNotifySettings", mute)),
+        ]
+        if !r.draft.is_empty() { fields.push(opentg.tl.f("draft", opentg.tl.obj("draftMessage", [opentg.tl.text("message", r.draft), opentg.tl.int("date", AT)]))) }
+        all.push(opentg.tl.obj("dialog", fields))
+        messages.push(match r.last { .Some(m) => m.clone(), .None => message(r.chat, 1, "hello", []) })
+    }
+    opentg.tl.obj(kind, [opentg.tl.f("dialogs", .List(all)), opentg.tl.f("messages", .List(messages)), opentg.tl.f("chats", .List([])), opentg.tl.f("users", .List([]))])
+}
+
+/// The answer to a message sent: its new id.
+pub fn made(id: i64) -> opentg.tl.Value {
+    opentg.tl.obj("updateShortSentMessage", [opentg.tl.yes("out", true), opentg.tl.int("id", id), opentg.tl.int("pts", 1), opentg.tl.int("pts_count", 1), opentg.tl.int("date", AT)])
+}
+
+pub fn changed(id: i64) -> opentg.tl.Value {
+    opentg.tl.obj("updates", [
+        opentg.tl.f("updates", .List([opentg.tl.obj("updateNewMessage", [opentg.tl.f("message", mine(id, "x")), opentg.tl.int("pts", 1), opentg.tl.int("pts_count", 1)])])),
+        opentg.tl.f("users", .List([])), opentg.tl.f("chats", .List([])), opentg.tl.int("date", AT), opentg.tl.int("seq", 0),
+    ])
+}
+
+pub fn affected() -> opentg.tl.Value { opentg.tl.obj("messages.affectedMessages", [opentg.tl.int("pts", 1), opentg.tl.int("pts_count", 1)]) }

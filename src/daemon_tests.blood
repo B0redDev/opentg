@@ -1,0 +1,150 @@
+namespace opentg.daemon
+
+/// Tools of the test: `hold` waits for `gate`, the others say what they were given.
+layer opentg.daemon.Handlers.Fake(dir: str): opentg.daemon.Handlers needs { std.sys.Fs, std.sys.Clock } {
+    fn run(tool: str, args: std.json.Value, mcp: bool) -> str fails { opentg.Failed } {
+        if tool == "hold" {
+            let n = if args.get_view("n") is .Some(v) { v.encode() } else { "" }
+            let _ = try std.sys.write_text("$dir/held.$n", "")
+            while !(std.sys.Fs.exists("$dir/gate") ?? false) {
+                std.sys.Clock.sleep(std.time.millis(10))
+            }
+            return "held"
+        }
+        if tool == "via" { return "$mcp" }
+        if tool == "nope" { fail opentg.Failed { message: "Unknown tool nope" } }
+        args.encode()
+    }
+}
+
+/// Sends `body` on `conn` and answers what the daemon said.
+fn say(move conn: std.os.Fd, body: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let _ = try std.sys.Net.send(conn, body)
+    let _ = try std.sys.Net.shutdown_write(conn)
+    match try opentg.rpc.receive(move conn, 20) {
+        .Ok(ok) => "ok $ok",
+        .Err(e) => "error ${e.message}",
+    }
+}
+
+fn give(queue: std.sync.Channel<std.os.Fd>, move conn: std.os.Fd) needs { std.sys.Net } {
+    match move std.sync.Channel.send(queue, move conn) {
+        .Ok(_) => {},
+        .Err(refused) => match move refused {
+            .Full { item } => std.sys.Net.close_quiet(move item),
+            .Closed { item } => std.sys.Net.close_quiet(move item),
+        },
+    }
+}
+
+fn next(conns: std.sync.Channel<std.os.Fd>, body: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let got = try std.sync.Channel.recv(conns)
+    match move got {
+        .Ok(conn) => say(move conn, body),
+        .Err(_) => "no connection",
+    }
+}
+
+fn hold(conns: std.sync.Channel<std.os.Fd>, i: u64, held: std.sync.Channel<std.os.Fd>) needs { std.sys.Net } {
+    let got = try std.sync.Channel.recv(conns)
+    match move got {
+        .Ok(conn) => {
+            let _ = try std.sys.Net.send(conn, "{\"tool\":\"hold\",\"args\":{\"n\":$i}}")
+            let _ = try std.sys.Net.shutdown_write(conn)
+            give(held, move conn)
+        },
+        .Err(_) => {},
+    }
+}
+
+/// The client side of the whole test; its last word stops the daemon.
+fn drive(conns: std.sync.Channel<std.os.Fd>, dir: str) -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } {
+    let said: Vec<str> = []
+    let held: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(0)
+    for i in 0..BUSY {
+        hold(conns, i, held)
+    }
+    for i in 0..BUSY {
+        while !(std.sys.Fs.exists("$dir/held.$i") ?? false) {
+            std.sys.Clock.sleep(std.time.millis(5))
+        }
+    }
+    said.push(next(conns, "{\"tool\":\"echo\",\"args\":{}}"))
+    said.push(next(conns, "{\"tool\":\"ping\",\"args\":{}}"))
+    said.push(next(conns, "{\"tool\":\"stop\",\"args\":{\"build\":\"stamp-0\"}}"))
+    let _ = try std.sys.write_text("$dir/gate", "")
+    for _ in 0..BUSY {
+        said.push(next(held, ""))
+    }
+    said.push(next(conns, "{\"tool\":\"echo\",\"args\":{\"text\":\"a\"}}"))
+    said.push(next(conns, "{\"tool\":\"via\",\"args\":{},\"via\":\"mcp\"}"))
+    said.push(next(conns, "{\"tool\":\"via\",\"args\":{}}"))
+    said.push(next(conns, "{\"tool\":\"via\",\"args\":{},\"via\":\"other\"}"))
+    said.push(next(conns, "{\"tool\":\"nope\",\"args\":{}}"))
+    let big = "{\"tool\":\"echo\",\"args\":{\"text\":\""
+    while big.len() < opentg.rpc.BODY {
+        big.push("xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx")
+    }
+    big.push("\"}}")
+    said.push(next(conns, big))
+    said.push(next(conns, "{\"tool\":\"stop\",\"args\":{\"build\":\"stamp-1\"}}"))
+    std.sync.Channel.close_drain(move held) { move conn => std.sys.Net.close_quiet(move conn) }
+    said
+}
+
+test "calls past the limit are refused while a ping answers, a stop for another build is ignored, and the slots free up" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.with_prefix("otg-d")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let at = dir.path()
+        let socket = "$at/s.sock"
+        provide { opentg.daemon.Handlers.Fake(at) } {
+            let listener = std.sys.Unix.listen(socket, 64)?
+            defer std.sys.Net.close_quiet(move listener)
+            let conns: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(0)
+            // Connected from here, used from the client's thread: only this one may name a path.
+            for _ in 0..BUSY + 10 {
+                match move try std.sys.Unix.connect(socket) {
+                    .Ok(conn) => give(conns, move conn),
+                    .Err(_) => assert false,
+                }
+            }
+            scope {
+                let client = fork { drive(conns, at) }
+                let served = try serve_on(listener, socket, "stamp-1")
+                assert served.is_ok()
+                let said = std.tasks.Task.join_ok(move client)
+                assert said.len() == BUSY + 10
+                assert said[0].starts_with("error 16 calls are running already: nothing was done.")
+                assert said[1] == "ok stamp-1"
+                assert said[2] == "ok Already replaced."
+                for i in 3..3 + BUSY {
+                    assert said[i] == "ok held"
+                }
+                assert said[3 + BUSY] == "ok {\"text\":\"a\"}"
+                assert said[4 + BUSY] == "ok true"
+                assert said[5 + BUSY] == "ok false"
+                assert said[6 + BUSY] == "error Not a request opentg understands: nothing was done."
+                assert said[7 + BUSY] == "error Unknown tool nope"
+                assert said[8 + BUSY] == "error Too much to send in one call: the limit is 1048576 bytes."
+                assert said[9 + BUSY] == "ok Stopped."
+            }
+            std.sync.Channel.close_drain(move conns) { move conn => std.sys.Net.close_quiet(move conn) }
+            assert !std.sys.Fs.exists(socket)?
+        }
+    }
+}
+
+test "a request too big to send is refused before it goes" {
+    let big = ""
+    while big.len() <= opentg.rpc.BODY {
+        big.push("xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx")
+    }
+    let args = std.json.object()
+    args.push("text", .Str(big))
+    let why = match try opentg.rpc.request("telegram_send", args.finish(), false) {
+        .Ok(_) => "",
+        .Err(e) => e.message.clone(),
+    }
+    assert why == "Too much to send in one call: the limit is 1048576 bytes."
+}

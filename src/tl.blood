@@ -1,0 +1,319 @@
+namespace opentg.tl
+
+/// A Telegram object, shaped by the schema instead of by one type for each of its 1700 constructors.
+pub enum Value {
+    Null
+    Bool { on: bool }
+    Int { n: i64 }
+    Real { x: f64 }
+    Str { text: str }
+    Bytes { raw: Vec<u8> }
+    List { items: Vec<Value> }
+    /// `none` is always empty: the list that a missing field lends.
+    Obj { name: str, fields: Vec<Field>, none: Vec<Value> }
+}
+
+pub struct Field { key: str, value: Value }
+
+/// Bytes that are not what the schema says, or an object it does not have.
+pub struct Bad { message: str }
+
+const VECTOR: u32 = 481674261
+const TRUE: u32 = 2574415285
+const FALSE: u32 = 3162085175
+const NULL: u32 = 1450380236
+
+// ---- building and reading values
+
+pub fn obj(name: str, move fields: Vec<Field>) -> Value { .Obj { name: name.clone(), fields, none: [] } }
+pub fn unit(name: str) -> Value { obj(name, []) }
+pub fn f(key: str, move value: Value) -> Field { Field { key: key.clone(), value } }
+pub fn int(key: str, n: i64) -> Field { f(key, .Int(n)) }
+pub fn text(key: str, s: str) -> Field { f(key, .Str(s.clone())) }
+pub fn raw(key: str, b: [u8]) -> Field { f(key, .Bytes(opentg.crypto.cat([b]))) }
+pub fn yes(key: str, on: bool) -> Field { f(key, if on { .Bool(true) } else { .Null }) }
+
+pub fn Value.at(v: Value, key: str) -> Option<view Value> {
+    if v is .Obj { fields, .. } {
+        for x in fields { if x.key == key { return .Some(x.value) } }
+    }
+    .None
+}
+
+/// Whether the field is there; a flag that is off is not.
+pub fn Value.has(v: Value, key: str) -> bool {
+    match v.at(key) { .Some(x) => !(x is .Null) && !(x is .Bool(false)), .None => false }
+}
+
+pub fn Value.num(v: Value, key: str) -> i64 {
+    if v.at(key) is .Some(x) { if x is .Int(n) { return n } }
+    0
+}
+
+pub fn Value.real(v: Value, key: str) -> f64 {
+    if v.at(key) is .Some(x) { if x is .Real(n) { return n } }
+    0.0
+}
+
+pub fn Value.str(v: Value, key: str) -> str {
+    if v.at(key) is .Some(x) { if x is .Str(s) { return s.clone() } }
+    ""
+}
+
+pub fn Value.bin(v: Value, key: str) -> Vec<u8> {
+    if v.at(key) is .Some(x) { if x is .Bytes(b) { return b.clone() } }
+    []
+}
+
+pub fn Value.is(v: Value, name: str) -> bool {
+    if v is .Obj { name: n, .. } { n == name } else { false }
+}
+
+pub fn Value.name(v: Value) -> str {
+    if v is .Obj { name, .. } { name.clone() } else { "" }
+}
+
+/// The items of a list field of an object; none when it is not there.
+pub fn Value.list(v: Value, key: str) -> [Value] {
+    match v {
+        .Obj { fields, none, .. } => {
+            for x in fields { if x.key == key { if x.value is .List(items) { return items.view_of() } } }
+            none.view_of()
+        }
+        .List(items) => items.view_of()
+        // Always false here: Telegram put a bare value where an object goes, and the daemon starts again.
+        _ => {
+            assert v is .Obj { .. }
+            v.list(key)
+        }
+    }
+}
+
+/// The items of an answer that is a list itself.
+pub fn Value.items(v: Value) -> [Value] { v.list("") }
+
+// ---- schema
+
+priv struct Arg { key: str, kind: u8, vector: bool, word: i64, bit: u32 }
+priv struct Ctor { name: str, id: u32, args: Vec<Arg> }
+
+pub struct Schema { priv ctors: Vec<Ctor>, priv by_name: Map<str, u64>, priv by_id: Map<u32, u64> }
+
+pub fn Schema.load() -> Schema {
+    let out = Schema { ctors: [], by_name: Map.new(), by_id: Map.new() }
+    for row in SCHEMA.split("\n") {
+        let words = row.split(" ")
+        let id: u32 = 0
+        for c in std.bytes.of_str(words[1]) { id = (id << 4) | (std.enc.hex_nibble(c) ?? 0).to_u32() }
+        let args: Vec<Arg> = []
+        for i in 2..words.len() {
+            let colon = words[i].find(":") ?? 0
+            let kind: view str = words[i][colon + 1..]
+            let word: i64 = -1
+            let bit: u32 = 0
+            let at: u64 = 0
+            if kind.len() > 2 && kind.byte(1) == '/' {
+                word = (kind.byte(0) - '0').to_i64()
+                at = 2
+                while kind.byte(at) != '?' {
+                    bit = bit * 10 + (kind.byte(at) - '0').to_u32()
+                    at += 1
+                }
+                at += 1
+            }
+            let vector = kind.byte(at) == 'V'
+            if vector { at += 1 }
+            args.push(Arg { key: words[i][..colon].clone(), kind: kind.byte(at), vector, word, bit })
+        }
+        let index = out.ctors.len()
+        out.by_name.insert(words[0].clone(), index)
+        out.by_id.insert(id, index)
+        out.ctors.push(Ctor { name: words[0].clone(), id, args })
+    }
+    out
+}
+
+// ---- encoding
+
+pub fn encode(s: Schema, v: Value) -> Vec<u8> fails { Bad } {
+    let out: Vec<u8> = []
+    put(s, v, mut out)?
+    out
+}
+
+pub fn put_bytes(mut out: Vec<u8>, d: [u8]) {
+    // Padded by its own length, wherever it starts: a session has loose bytes before its fields.
+    let start = out.len()
+    if d.len < 254 {
+        out.push(d.len.to_u8())
+    } else {
+        out.push_u32_le((d.len.to_u32() << 8) | 254)
+    }
+    out.push_bytes(d)
+    while (out.len() - start) % 4 != 0 { out.push(0) }
+}
+
+/// Whether an optional field goes out: `true` ones are flags alone, and a `Bool` that is false still goes.
+priv fn given(v: Value, a: Arg) -> bool {
+    if a.kind == 't' { return v.has(a.key) }
+    match v.at(a.key) { .Some(x) => !(x is .Null), .None => false }
+}
+
+priv fn put(s: Schema, v: Value, mut out: Vec<u8>) fails { Bad } {
+    match v {
+        .Bool(on) => out.push_u32_le(if on { TRUE } else { FALSE })
+        .List(items) => {
+            out.push_u32_le(VECTOR)
+            out.push_u32_le(items.len().to_u32())
+            for x in items { put(s, x, mut out)? }
+        }
+        .Obj { name, fields, .. } => {
+            let .Some(index) = s.by_name.get_view(name) else { fail Bad { message: "no $name in the schema" } }
+            let c = s.ctors[index]
+            out.push_u32_le(c.id)
+            let words: i64 = 0
+            for a in c.args {
+                if a.kind == '#' {
+                    let bits: u32 = 0
+                    for b in c.args { if b.word == words && given(v, b) { bits |= 1u32 << b.bit } }
+                    out.push_u32_le(bits)
+                    words += 1
+                    continue
+                }
+                if a.word >= 0 && !given(v, a) { continue }
+                if a.kind == 't' { continue }
+                let .Some(x) = v.at(a.key) else { fail Bad { message: "$name needs ${a.key}" } }
+                if a.vector {
+                    let list = v.list(a.key)
+                    out.push_u32_le(VECTOR)
+                    out.push_u32_le(list.len.to_u32())
+                    for item in list { put_one(s, a.kind, item, mut out)? }
+                } else {
+                    put_one(s, a.kind, x, mut out)?
+                }
+            }
+            for x in fields {
+                let known = false
+                for a in c.args { if a.key == x.key { known = true } }
+                if !known { fail Bad { message: "$name has no ${x.key}" } }
+            }
+        }
+        _ => fail Bad { message: "a bare value where an object goes" }
+    }
+}
+
+priv fn put_one(s: Schema, kind: u8, v: Value, mut out: Vec<u8>) fails { Bad } {
+    match (kind, v) {
+        ('i', .Int(n)) => {
+            // Dates past 2038 land here: cut to 32 bits they would mean another moment.
+            if n < -2147483648 || n > 2147483647 { fail Bad { message: "$n is too large for Telegram" } }
+            out.push_u32_le((n & 4294967295).to_u32())
+        }
+        ('l', .Int(n)) => out.push_u64_le(n.cast_unsigned())
+        ('d', .Real(x)) => out.push_u64_le(x.to_bits())
+        ('s', .Str(x)) => put_bytes(mut out, std.bytes.of_str(x))
+        ('b', .Bytes(x)) => put_bytes(mut out, x)
+        ('o' | 'q', .Bytes(x)) => out.push_bytes(x)
+        ('X', _) => put(s, v, mut out)?
+        _ => fail Bad { message: "a value of the wrong kind" }
+    }
+}
+
+// ---- decoding
+
+/// Where decoding is in the bytes.
+pub struct Cursor { pos: u64 }
+
+pub fn u32_at(d: [u8], mut c: Cursor) -> u32 fails { Bad } {
+    if d.len < 4 || c.pos > d.len - 4 { fail Bad { message: "cut short" } }
+    let at = c.pos
+    c.pos += 4
+    d[at].to_u32() | (d[at + 1].to_u32() << 8) | (d[at + 2].to_u32() << 16) | (d[at + 3].to_u32() << 24)
+}
+
+pub fn i64_at(d: [u8], mut c: Cursor) -> i64 fails { Bad } {
+    let low = u32_at(d, mut c)?.to_u64()
+    let high = u32_at(d, mut c)?.to_u64()
+    (low | (high << 32)).cast_signed()
+}
+
+pub fn take(d: [u8], mut c: Cursor, n: u64) -> [u8] from { d } fails { Bad } {
+    if n > d.len || c.pos > d.len - n { fail Bad { message: "cut short" } }
+    let at = c.pos
+    c.pos += n
+    d[at..at + n]
+}
+
+pub fn bytes_at(d: [u8], mut c: Cursor) -> [u8] from { d } fails { Bad } {
+    let first = take(d, mut c, 1)?[0].to_u64()
+    let n = first
+    let head: u64 = 1
+    if first == 254 {
+        let l = take(d, mut c, 3)?
+        n = l[0].to_u64() | (l[1].to_u64() << 8) | (l[2].to_u64() << 16)
+        head = 4
+    }
+    let out = take(d, mut c, n)?
+    let over = (head + n) % 4
+    if over > 0 { let _ = take(d, mut c, 4 - over)? }
+    out
+}
+
+pub fn decode(s: Schema, d: [u8], mut c: Cursor) -> Value fails { Bad } { get(s, d, mut c, 0)? }
+
+const DEEPEST: u64 = 64
+
+priv fn get(s: Schema, d: [u8], mut c: Cursor, depth: u64) -> Value fails { Bad } {
+    if depth > DEEPEST { fail Bad { message: "nested too deep" } }
+    let id = u32_at(d, mut c)?
+    if id == VECTOR { return get_list(s, 'X', d, mut c, depth)? }
+    if id == TRUE { return .Bool(true) }
+    if id == FALSE { return .Bool(false) }
+    if id == NULL { return .Null }
+    let .Some(index) = s.by_id.get_view(id) else { fail Bad { message: "unknown object ${std.text.fmt_hex_u64_upper(id.to_u64(), 8)}" } }
+    let ctor = s.ctors[index]
+    let words: [u32; 2] = [0, 0]
+    let seen: u64 = 0
+    let fields: Vec<Field> = []
+    for a in ctor.args {
+        if a.kind == '#' {
+            words[seen] = u32_at(d, mut c)?
+            seen += 1
+            continue
+        }
+        if a.word >= 0 && (words[a.word.to_u64()] >> a.bit) & 1 == 0 { continue }
+        let value = if a.kind == 't' {
+            Value.Bool(true)
+        } else if a.vector {
+            if u32_at(d, mut c)? != VECTOR { fail Bad { message: "no list in ${ctor.name}.${a.key}" } }
+            get_list(s, a.kind, d, mut c, depth)?
+        } else {
+            get_one(s, a.kind, d, mut c, depth)?
+        }
+        fields.push(Field { key: a.key.clone(), value })
+    }
+    .Obj { name: ctor.name.clone(), fields, none: [] }
+}
+
+/// A list whose vector id was read already.
+pub fn get_list(s: Schema, kind: u8, d: [u8], mut c: Cursor, depth: u64) -> Value fails { Bad } {
+    let n = u32_at(d, mut c)?.to_u64()
+    // Every item takes 4 bytes at least.
+    if n > (d.len - c.pos) / 4 { fail Bad { message: "a list longer than its bytes" } }
+    let items: Vec<Value> = Vec.with_capacity(n)
+    for _ in 0..n { items.push(get_one(s, kind, d, mut c, depth)?) }
+    .List(items)
+}
+
+priv fn get_one(s: Schema, kind: u8, d: [u8], mut c: Cursor, depth: u64) -> Value fails { Bad } {
+    match kind {
+        'i' => .Int(u32_at(d, mut c)?.cast_signed().to_i64())
+        'l' => .Int(i64_at(d, mut c)?)
+        'd' => .Real(std.f64.from_bits(i64_at(d, mut c)?.cast_unsigned()))
+        's' => .Str(std.text.from_utf8_lossy(bytes_at(d, mut c)?))
+        'b' => .Bytes(opentg.crypto.cat([bytes_at(d, mut c)?]))
+        'o' => .Bytes(opentg.crypto.cat([take(d, mut c, 16)?]))
+        'q' => .Bytes(opentg.crypto.cat([take(d, mut c, 32)?]))
+        _ => get(s, d, mut c, depth + 1)?
+    }
+}

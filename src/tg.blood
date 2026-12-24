@@ -1,0 +1,364 @@
+namespace opentg.tg
+
+/// A user, group or channel; `id` is marked as Telegram's bots see it: groups negative, channels -100….
+pub struct Peer { id: i64, kind: str, name: str, username: str, myself: bool, forum: bool, hash: i64, min: bool }
+
+/// What the daemon was started with.
+pub struct Settings { me: str, writes: str, window: str, transcribe: str, downloads: str, log: str, burst: u64 }
+
+/// Telegram as the commands see it.
+pub shareable service Tg {
+    /// Sends a request to a data center, 0 for the account's own, and remembers the chats and users in the answer.
+    fn invoke(dc: i64, query: opentg.tl.Value) -> opentg.tl.Value from {} fails { opentg.Failed }
+    fn peer(id: i64) -> Option<Peer> from {}
+    fn contacts() -> Vec<Peer> from {} fails { opentg.Failed }
+    fn settings() -> Settings from {}
+    /// Updates flow only while someone listens.
+    fn listen(on: bool) fails { opentg.Failed }
+    /// Grows with each message that arrives in a chat; 0 is any chat.
+    fn arrivals(id: i64) -> u64
+    /// Waits for something to arrive, `ns` at most.
+    fn pause(ns: u64)
+    fn ask(a: opentg.approval.Approval) -> bool fails { opentg.Failed }
+    /// Takes `n` places under the hourly ceiling; the number gives them back with `release`.
+    fn reserve(n: u64) -> u64 fails { opentg.Failed }
+    fn release(slot: u64)
+}
+
+// ---- peers
+
+const CHANNELS: i64 = -1_000_000_000_000
+
+/// The marked id of a `peerUser`, `peerChat` or `peerChannel`.
+pub fn id_of(peer: opentg.tl.Value) -> i64 {
+    if peer.is("peerUser") { return peer.num("user_id") }
+    if peer.is("peerChat") { return 0 - peer.num("chat_id") }
+    if peer.is("peerChannel") { return CHANNELS - peer.num("channel_id") }
+    0
+}
+
+pub fn input_peer(p: Peer) -> opentg.tl.Value {
+    if p.myself { return opentg.tl.unit("inputPeerSelf") }
+    if p.id > 0 { return opentg.tl.obj("inputPeerUser", [opentg.tl.int("user_id", p.id), opentg.tl.int("access_hash", p.hash)]) }
+    if p.id > CHANNELS { return opentg.tl.obj("inputPeerChat", [opentg.tl.int("chat_id", 0 - p.id)]) }
+    opentg.tl.obj("inputPeerChannel", [opentg.tl.int("channel_id", CHANNELS - p.id), opentg.tl.int("access_hash", p.hash)])
+}
+
+pub fn is_channel(id: i64) -> bool { id <= CHANNELS }
+
+pub fn input_channel(p: Peer) -> opentg.tl.Value {
+    opentg.tl.obj("inputChannel", [opentg.tl.int("channel_id", CHANNELS - p.id), opentg.tl.int("access_hash", p.hash)])
+}
+
+priv fn username(v: opentg.tl.Value) -> str {
+    if v.has("username") { return v.str("username") }
+    for u in v.list("usernames") { return u.str("username") }
+    ""
+}
+
+/// A user or chat as Telegram describes it.
+pub fn parse_peer(v: opentg.tl.Value) -> Option<Peer> {
+    if v.is("user") {
+        let first = v.str("first_name")
+        let last = v.str("last_name")
+        let name = if first.is_empty() { "Deleted Account" } else if last.is_empty() { first } else { "$first $last" }
+        return .Some(Peer {
+            id: v.num("id"), kind: if v.has("bot") { "bot" } else { "user" }, name, username: username(v), myself: v.has("self"),
+            forum: false, hash: v.num("access_hash"), min: v.has("min"),
+        })
+    }
+    if v.is("chat") || v.is("chatForbidden") {
+        return .Some(Peer { id: 0 - v.num("id"), kind: "group", name: v.str("title"), username: "", myself: false, forum: false, hash: 0, min: false })
+    }
+    if v.is("channel") || v.is("channelForbidden") {
+        let kind = if v.has("broadcast") && !v.has("monoforum") && !v.has("gigagroup") { "channel" } else { "group" }
+        return .Some(Peer {
+            id: CHANNELS - v.num("id"), kind, name: v.str("title"), username: username(v), myself: false,
+            forum: v.has("forum"), hash: v.num("access_hash"), min: v.has("min"),
+        })
+    }
+    .None
+}
+
+/// Keeps the users and chats of an answer. A "min" one has no hash that works: it never replaces a whole one.
+pub fn remember(mut peers: Map<i64, Peer>, v: opentg.tl.Value) {
+    if !(v is .Obj { .. }) { return }
+    for key in ["users", "chats"] {
+        for x in v.list(key) {
+            let .Some(p) = parse_peer(x) else { continue }
+            if p.min && peers.contains(p.id) { continue }
+            peers.insert(p.id, p)
+        }
+    }
+}
+
+// ---- hourly ceiling
+
+pub const WRITES_PER_HOUR: u64 = 30
+const HOUR: u64 = 3_600_000_000_000
+
+@derive(Copy)
+priv struct Slot { number: u64, at: u64, n: u64 }
+
+pub struct Ceiling { priv slots: Vec<Slot>, priv next: u64 }
+
+pub fn Ceiling.new() -> Ceiling { Ceiling { slots: [], next: 1 } }
+
+pub fn Ceiling.reserve(mut c: Ceiling, n: u64, now: u64) -> u64 fails { opentg.Failed } {
+    c.slots.retain { s => now - s.at < HOUR }
+    let used: u64 = 0
+    for s in c.slots { used += s.n }
+    if used + n > WRITES_PER_HOUR {
+        fail opentg.Failed { message: "The ceiling is $WRITES_PER_HOUR messages an hour: $used went in the last hour and this needs $n more. Nothing was done." }
+    }
+    let number = c.next
+    c.next += 1
+    c.slots.push(Slot { number, at: now, n })
+    number
+}
+
+pub fn Ceiling.release(mut c: Ceiling, slot: u64) { c.slots.retain { s => s.number != slot } }
+
+// ---- arrivals
+
+pub fn count_arrivals(mut marks: Map<i64, u64>, update: opentg.tl.Value) {
+    if update.is("updateShort") {
+        if update.at("update") is .Some(u) { count_one(mut marks, u) }
+    } else if update.is("updateShortMessage") {
+        if !update.has("out") { bump(mut marks, update.num("user_id")) }
+    } else if update.is("updateShortChatMessage") {
+        if !update.has("out") { bump(mut marks, 0 - update.num("chat_id")) }
+    } else if update.is("updatesTooLong") {
+        bump(mut marks, 0)
+    } else {
+        for u in update.list("updates") { count_one(mut marks, u) }
+    }
+}
+
+priv fn count_one(mut marks: Map<i64, u64>, u: opentg.tl.Value) {
+    if u.is("updateChannelTooLong") {
+        bump(mut marks, CHANNELS - u.num("channel_id"))
+    } else if u.is("updateNewMessage") || u.is("updateNewChannelMessage") {
+        if u.at("message") is .Some(m) {
+            if m.has("out") { return }
+            if m.at("peer_id") is .Some(p) { bump(mut marks, id_of(p)) }
+        }
+    } else if u.is("updateLoginToken") {
+        bump(mut marks, 0)
+    }
+}
+
+priv fn bump(mut marks: Map<i64, u64>, id: i64) {
+    marks.insert(id, (marks.get_cloned(id) ?? 0) + 1)
+    if id != 0 { marks.insert(0, (marks.get_cloned(0) ?? 0) + 1) }
+}
+
+// ---- the connected client
+
+priv struct State {
+    schema: opentg.tl.Schema
+    app: opentg.mt.App
+    home: opentg.mt.Conn
+    /// Connections to other data centers, for the files that live there.
+    others: Vec<opentg.mt.Conn>
+    peers: Map<i64, Peer>
+    marks: Map<i64, u64>
+    listeners: u64
+    ceiling: Ceiling
+    settings: Settings
+}
+
+pub struct Handle { priv state: Mutex<State>, priv screen: opentg.approval.Window }
+
+pub fn Handle.new(app_id: i64, move home: opentg.mt.Conn, move settings: Settings, move screen: opentg.approval.Window) -> Handle {
+    Handle {
+        screen,
+        state: Mutex.new(State {
+            schema: opentg.tl.Schema.load(), app: opentg.mt.App { id: app_id, version: opentg.VERSION }, home, others: [],
+            peers: Map.new(), marks: Map.new(), listeners: 0, ceiling: Ceiling.new(), settings,
+        }),
+    }
+}
+
+/// Remembers a user or chat given on its own.
+pub fn Handle.learn(h: Handle, v: opentg.tl.Value) {
+    if parse_peer(v) is .Some(p) { h.state.with { mut s => s.peers.insert(p.id, p.clone()) } }
+}
+
+/// Asks for updates from here on, without a request of its own: a login waits for the one that says it was scanned.
+pub fn Handle.count_updates(h: Handle) { h.state.with { mut s => s.listeners += 1 } }
+
+/// How many times a login code was scanned.
+pub fn Handle.scans(h: Handle) -> u64 { h.state.with { mut s => s.marks.get_cloned(0) ?? 0 } }
+
+pub fn Handle.set_me(h: Handle, me: str) { h.state.with { mut s => s.settings.me = me.clone() } }
+
+/// The key and address of the account's own data center, to save after a login.
+pub fn Handle.home(h: Handle) -> (opentg.mt.Server, Vec<u8>) {
+    h.state.with { mut s => (s.home.server.clone(), s.home.key.clone()) }
+}
+
+pub fn Handle.close(move h: Handle) needs { std.sys.Net } {
+    let Handle { state, .. } = h
+    let s = Mutex.into_inner(move state)
+    s.home.close()
+    for c in mut s.others { c.close() }
+}
+
+/// Moves to another data center, where a login belongs: a new key, no session yet.
+pub fn Handle.move_to(h: Handle, dc: i64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { opentg.Failed } {
+    let done: Result<(), opentg.mt.Trouble> = h.state.with { mut s => try s.go(dc) }
+    if done is .Err(e) { fail opentg.Failed { message: why(e) } }
+}
+
+pub fn address(dc: i64, testing: bool) -> opentg.mt.Server {
+    let ip = if testing {
+        match dc { 1 => "149.154.175.10", 3 => "149.154.175.117", _ => "149.154.167.40" }
+    } else {
+        match dc { 1 => "149.154.175.50", 3 => "149.154.175.100", 4 => "149.154.167.91", 5 => "149.154.171.5", _ => "149.154.167.50" }
+    }
+    opentg.mt.Server { dc, ip, port: 443, testing }
+}
+
+priv fn why(t: opentg.mt.Trouble) -> str {
+    match t {
+        .Rpc { code, text } => "Telegram API error $code: $text"
+        .Lost(w) => w.clone()
+        .Broken(w) => w.clone()
+    }
+}
+
+priv fn State.go(mut s: State, dc: i64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { opentg.mt.Trouble } {
+    let c = opentg.mt.Conn.new(address(dc, s.home.server.testing), [])
+    c.agree(s.schema)?
+    s.home.close()
+    s.home = c
+}
+
+/// One try at a request, with the lock held.
+priv fn State.once(mut s: State, dc: i64, query: opentg.tl.Value) -> opentg.tl.Value needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { opentg.mt.Trouble } {
+    let answer = if dc == 0 || dc == s.home.server.dc {
+        s.home.call(s.schema, s.app, query, s.listeners > 0)?
+    } else {
+        let i = s.other(dc)?
+        s.others[i].call(s.schema, s.app, query, false)?
+    }
+    remember(mut s.peers, answer)
+    s.count()
+    answer
+}
+
+priv fn State.count(mut s: State) {
+    for u in s.home.updates {
+        count_arrivals(mut s.marks, u)
+        remember(mut s.peers, u)
+    }
+    s.home.updates.clear()
+}
+
+/// The connection to another data center, logged in there with a pass from home.
+priv fn State.other(mut s: State, dc: i64) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { opentg.mt.Trouble } {
+    for i in 0..s.others.len() { if s.others[i].server.dc == dc { return i } }
+    let pass = s.home.call(s.schema, s.app, opentg.tl.obj("auth.exportAuthorization", [opentg.tl.int("dc_id", dc)]), s.listeners > 0)?
+    let c = opentg.mt.Conn.new(address(dc, s.home.server.testing), [])
+    c.agree(s.schema)?
+    let _ = c.call(s.schema, s.app, opentg.tl.obj("auth.importAuthorization", [opentg.tl.int("id", pass.num("id")), opentg.tl.raw("bytes", pass.bin("bytes"))]), false)?
+    s.others.push(c)
+    s.others.len() - 1
+}
+
+/// Seconds in an error such as FLOOD_WAIT_12, when it is one that asks to wait.
+priv fn asked_to_wait(text: str) -> Option<u64> {
+    for name in ["FLOOD_WAIT_", "SLOWMODE_WAIT_", "FLOOD_PREMIUM_WAIT_"] {
+        if text.starts_with(name) { return (try std.num.parse_u64(text[name.len()..])).ok() }
+    }
+    .None
+}
+
+const PATIENCE: u64 = 10
+/// Files are many requests: Telegram slows them down and expects the client to wait.
+const FILE_PATIENCE: u64 = 300
+
+pub fn Handle.invoke(h: Handle, dc: i64, query: opentg.tl.Value) -> opentg.tl.Value needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { opentg.Failed } {
+    let patience = if query.name().starts_with("upload.") { FILE_PATIENCE } else { PATIENCE }
+    let lost = false
+    let tries: u64 = 0
+    loop {
+        tries += 1
+        let got: Result<opentg.tl.Value, opentg.mt.Trouble> = h.state.with { mut s => try s.once(dc, query) }
+        match move got {
+            .Ok(v) => { return v }
+            .Err(.Lost(w)) => {
+                // Going again is safe: a message carries a random id, and Telegram takes each id once.
+                if tries >= 3 { fail opentg.Failed { message: w } }
+                lost = true
+            }
+            .Err(.Broken(w)) => { fail opentg.Failed { message: w } }
+            .Err(.Rpc { code, text }) => {
+                if lost && text == "RANDOM_ID_DUPLICATE" {
+                    fail opentg.Failed { message: "The connection broke while sending, and Telegram already has the message: look in the chat before sending it again." }
+                }
+                if asked_to_wait(text) is .Some(s) {
+                    if s <= patience && tries < 20 {
+                        std.time.sleep(std.time.seconds(s.to_i64() + 1))
+                        continue
+                    }
+                }
+                if (code >= 500 || code < 0) && tries < 3 {
+                    std.time.sleep(std.time.seconds(1))
+                    continue
+                }
+                fail opentg.Failed { message: "Telegram API error $code: $text" }
+            }
+        }
+    }
+}
+
+pub fn Handle.listen(h: Handle, on: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { opentg.Failed } {
+    if on {
+        h.state.with { mut s => s.listeners += 1 }
+        // The first request that is not "without updates" subscribes the session.
+        let _ = h.invoke(0, opentg.tl.unit("updates.getState"))?
+    } else {
+        // A new session, at the next request, gets no updates.
+        h.state.with { mut s =>
+            s.listeners -= 1
+            if s.listeners == 0 { s.home.close() }
+        }
+    }
+}
+
+pub fn Handle.pause(h: Handle, ns: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let fd = h.state.with { mut s => s.home.fd }
+    // Waited for without the lock, so that other calls go on.
+    if fd < 0 || !opentg.mt.ready(fd, ns) {
+        if fd < 0 { std.time.sleep(std.time.nanos(ns)) }
+        return
+    }
+    h.state.with { mut s =>
+        let _ = try s.home.drain(s.schema)
+        s.count()
+    }
+}
+
+pub layer Tg.Live(h: Handle): Tg needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    fn invoke(dc: i64, query: opentg.tl.Value) -> opentg.tl.Value fails { opentg.Failed } { h.invoke(dc, query)? }
+    fn peer(id: i64) -> Option<Peer> { h.state.with { mut s => s.peers.get_cloned(id) } }
+    fn contacts() -> Vec<Peer> fails { opentg.Failed } {
+        let v = h.invoke(0, opentg.tl.obj("contacts.getContacts", [opentg.tl.int("hash", 0)]))?
+        let out: Vec<Peer> = []
+        for u in v.list("users") { if parse_peer(u) is .Some(p) { out.push(p.clone()) } }
+        out
+    }
+    fn settings() -> Settings { h.state.with { mut s => s.settings.clone() } }
+    fn listen(on: bool) fails { opentg.Failed } { h.listen(on)? }
+    fn arrivals(id: i64) -> u64 { h.state.with { mut s => s.marks.get_cloned(id) ?? 0 } }
+    fn pause(ns: u64) { h.pause(ns) }
+    fn ask(a: opentg.approval.Approval) -> bool fails { opentg.Failed } { opentg.approval.ask_in(a, h.screen)? }
+    fn reserve(n: u64) -> u64 fails { opentg.Failed } {
+        let now = std.sys.Clock.now()
+        let got: Result<u64, opentg.Failed> = h.state.with { mut s => try s.ceiling.reserve(n, now) }
+        match move got { .Ok(slot) => slot, .Err(e) => fail e }
+    }
+    fn release(slot: u64) { h.state.with { mut s => s.ceiling.release(slot) } }
+}

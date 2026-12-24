@@ -1,0 +1,222 @@
+namespace opentg.text
+
+test "plain strips control and direction characters" {
+    assert plain("Mario Rossi") == "Mario Rossi"
+    assert plain("  Ma\u{7}rio\r\n\u{0}Rossi\t ") == "Ma rio Rossi"
+    assert plain("evil\u{202e}gnp.exe") == "evilgnp.exe"
+    assert plain("\u{61c}\u{200b}a\u{200e}\u{200f}\u{2060}\u{2066}b\u{2069}\u{feff}") == "ab"
+    assert plain("a\u{2028}b\u{2029}c\u{85}d") == "a b c d"
+    assert plain("a\n\u{200b}\nb") == "a  b"
+    assert plain("\u{a0}\u{3000} spazi \u{2003}\u{feff}") == "spazi"
+    assert plain("Niccolò Fuà È") == "Niccolò Fuà È"
+    assert plain("Nicco\u{300} Fua\u{300}") == "Nicco\u{300} Fua\u{300}"
+    assert plain("İstanbul ǅ Å Å ﬁ ½") == "İstanbul ǅ Å Å ﬁ ½"
+    assert plain("한글 이름 뷁") == "한글 이름 뷁"
+    assert plain("한") == "한"
+    assert plain("ΟΔΟΣ ΣΟΦΙΑ. ΑΣ\u{301} Σ") == "ΟΔΟΣ ΣΟΦΙΑ. ΑΣ\u{301} Σ"
+    assert plain("ΑΣ'Α") == "ΑΣ'Α"
+    assert plain("Zoë 👩\u{200d}👩\u{200d}👧 🇮🇹 ❤\u{fe0f}") == "Zoë 👩\u{200d}👩\u{200d}👧 🇮🇹 ❤\u{fe0f}"
+    assert plain("q\u{307}\u{323} ṩ ḋ\u{323}") == "q\u{307}\u{323} ṩ ḋ\u{323}"
+    assert plain("\u{f71}\u{f72} \u{f77} \u{344} Å Ω 豈 丽 𝅗\u{1d165}") == "\u{f71}\u{f72} \u{f77} \u{344} Å Ω 豈 丽 𝅗\u{1d165}"
+    assert plain("א\u{5b8}ב م\u{64e}ر\u{652}ح\u{64e}ب\u{64b}ا ह\u{93f}न\u{94d}द\u{940} ไทย") == "א\u{5b8}ב م\u{64e}ر\u{652}ح\u{64e}ب\u{64b}ا ह\u{93f}न\u{94d}द\u{940} ไทย"
+    assert plain("../../etc/passwd") == "../../etc/passwd"
+    assert plain("dir/sub/") == "dir/sub/"
+    assert plain("..") == ".."
+    assert plain("/") == "/"
+    assert plain("my photo (1).JPG") == "my photo (1).JPG"
+    assert plain("a:b*c?\"d<e>f|g\\h") == "a:b*c?\"d<e>f|g\\h"
+    assert plain("𝕏𝕐 𠀋 ٤ Ⅻ ²") == "𝕏𝕐 𠀋 ٤ Ⅻ ²"
+}
+
+test "fold removes accents and case" {
+    assert fold("Mario Rossi") == "mario rossi"
+    assert fold("  Ma\u{7}rio\r\n\u{0}Rossi\t ") == "  ma\u{7}rio\r\n\u{0}rossi\t "
+    assert fold("evil\u{202e}gnp.exe") == "evil\u{202e}gnp.exe"
+    assert fold("\u{61c}\u{200b}a\u{200e}\u{200f}\u{2060}\u{2066}b\u{2069}\u{feff}") == "\u{61c}\u{200b}a\u{200e}\u{200f}\u{2060}\u{2066}b\u{2069}\u{feff}"
+    assert fold("a\u{2028}b\u{2029}c\u{85}d") == "a\u{2028}b\u{2029}c\u{85}d"
+    assert fold("a\n\u{200b}\nb") == "a\n\u{200b}\nb"
+    assert fold("\u{a0}\u{3000} spazi \u{2003}\u{feff}") == "\u{a0}\u{3000} spazi \u{2003}\u{feff}"
+    assert fold("Niccolò Fuà È") == "niccolo fua e"
+    assert fold("Nicco\u{300} Fua\u{300}") == "nicco fua"
+    assert fold("İstanbul ǅ Å Å ﬁ ½") == "istanbul ǆ a a ﬁ ½"
+    assert fold("한글 이름 뷁") == "한글 이름 뷁"
+    assert fold("한") == "한"
+    assert fold("ΟΔΟΣ ΣΟΦΙΑ. ΑΣ\u{301} Σ") == "οδοσ σοφια. ασ σ"
+    assert fold("ΑΣ'Α") == "ασ'α"
+    assert fold("Zoë 👩\u{200d}👩\u{200d}👧 🇮🇹 ❤\u{fe0f}") == "zoe 👩\u{200d}👩\u{200d}👧 🇮🇹 ❤"
+    assert fold("q\u{307}\u{323} ṩ ḋ\u{323}") == "q s d"
+    assert fold("\u{f71}\u{f72} \u{f77} \u{344} Å Ω 豈 丽 𝅗\u{1d165}") == "   a ω 豈 丽 𝅗"
+    assert fold("א\u{5b8}ב م\u{64e}ر\u{652}ح\u{64e}ب\u{64b}ا ह\u{93f}न\u{94d}द\u{940} ไทย") == "אב مرحبا हनद ไทย"
+    assert fold("../../etc/passwd") == "../../etc/passwd"
+    assert fold("dir/sub/") == "dir/sub/"
+    assert fold("..") == ".."
+    assert fold("/") == "/"
+    assert fold("my photo (1).JPG") == "my photo (1).jpg"
+    assert fold("a:b*c?\"d<e>f|g\\h") == "a:b*c?\"d<e>f|g\\h"
+    assert fold("𝕏𝕐 𠀋 ٤ Ⅻ ²") == "𝕏𝕐 𠀋 ٤ ⅻ ²"
+}
+
+test "safe_name keeps one plain segment" {
+    assert safe_name("Mario Rossi") == "Mario Rossi"
+    assert safe_name("  Ma\u{7}rio\r\n\u{0}Rossi\t ") == "  Ma_rio___Rossi_ "
+    assert safe_name("evil\u{202e}gnp.exe") == "evil_gnp.exe"
+    assert safe_name("\u{61c}\u{200b}a\u{200e}\u{200f}\u{2060}\u{2066}b\u{2069}\u{feff}") == "__a____b__"
+    assert safe_name("a\u{2028}b\u{2029}c\u{85}d") == "a_b_c_d"
+    assert safe_name("a\n\u{200b}\nb") == "a___b"
+    assert safe_name("\u{a0}\u{3000} spazi \u{2003}\u{feff}") == "__ spazi __"
+    assert safe_name("Niccolò Fuà È") == "Niccolò Fuà È"
+    assert safe_name("Nicco\u{300} Fua\u{300}") == "Nicco_ Fua_"
+    assert safe_name("İstanbul ǅ Å Å ﬁ ½") == "İstanbul ǅ Å Å ﬁ ½"
+    assert safe_name("한글 이름 뷁") == "한글 이름 뷁"
+    assert safe_name("한") == "한"
+    assert safe_name("ΟΔΟΣ ΣΟΦΙΑ. ΑΣ\u{301} Σ") == "ΟΔΟΣ ΣΟΦΙΑ. ΑΣ_ Σ"
+    assert safe_name("ΑΣ'Α") == "ΑΣ_Α"
+    assert safe_name("Zoë 👩\u{200d}👩\u{200d}👧 🇮🇹 ❤\u{fe0f}") == "Zoë _____ __ __"
+    assert safe_name("q\u{307}\u{323} ṩ ḋ\u{323}") == "q__ ṩ ḋ_"
+    assert safe_name("\u{f71}\u{f72} \u{f77} \u{344} Å Ω 豈 丽 𝅗\u{1d165}") == "__ _ _ Å Ω 豈 丽 __"
+    assert safe_name("א\u{5b8}ב م\u{64e}ر\u{652}ح\u{64e}ب\u{64b}ا ह\u{93f}न\u{94d}द\u{940} ไทย") == "א_ב م_ر_ح_ب_ا ह_न_द_ ไทย"
+    assert safe_name("../../etc/passwd") == "passwd"
+    assert safe_name("dir/sub/") == "sub"
+    assert safe_name("..") == ".."
+    assert safe_name("/") == ""
+    assert safe_name("my photo (1).JPG") == "my photo _1_.JPG"
+    assert safe_name("a:b*c?\"d<e>f|g\\h") == "a_b_c__d_e_f_g_h"
+    assert safe_name("𝕏𝕐 𠀋 ٤ Ⅻ ²") == "𝕏𝕐 𠀋 ٤ Ⅻ ²"
+    assert safe_name("xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx.pdf") == "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx.pdf"
+    assert safe_name("é𠀋é𠀋é𠀋é𠀋é𠀋é𠀋é𠀋é𠀋é𠀋é𠀋é𠀋é𠀋é𠀋é𠀋é𠀋é𠀋é𠀋é𠀋é𠀋é𠀋é𠀋é𠀋é𠀋é𠀋é𠀋é𠀋é𠀋é𠀋é𠀋é𠀋aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.ogg") == "é𠀋é𠀋é𠀋é𠀋é𠀋é𠀋é𠀋é𠀋é𠀋é𠀋é𠀋é𠀋aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.ogg"
+}
+
+test "same compares up to canonical normalization" {
+    assert !same("Niccolò", "Nicco\u{300}")
+    assert same("Å", "A\u{30a}")
+    assert same("Å", "Å")
+    assert same("한", "한")
+    assert same("q\u{307}\u{323}", "q\u{323}\u{307}")
+    assert !same("a\u{301}\u{302}", "a\u{302}\u{301}")
+    assert !same("ﬁ", "fi")
+    assert !same("Mario", "mario")
+    assert same("豈", "豈")
+    assert !same("e", "é")
+}
+
+test "clip flattens and cuts" {
+    assert clip("short", 60) == "short"
+    assert clip("  lots \n\t of\u{a0}\u{3000}space  ", 60) == "lots of space"
+    assert clip("abcdefghij", 10) == "abcdefghij"
+    assert clip("abcdefghijk", 10) == "abcdefghij…"
+    assert clip("a\u{202e}b\u{7}c", 3) == "ab …"
+    assert clip("", 5) == ""
+    assert clip("èèèèèèèèèèèèèèèèèèèèèèèèèèèèèèèèèèèèèèèèèèèèèèèèèèèèèèèèèèèèèèèèèèèèèèèèèèèèèèèè", 60) == "èèèèèèèèèèèèèèèèèèèèèèèèèèèèèèèèèèèèèèèèèèèèèèèèèèèèèèèèèèèè…"
+}
+
+test "clip counts code points, not UTF-16 units" {
+    assert clip("😀😀😀", 2) == "😀😀…"
+    assert clip("😀😀", 2) == "😀😀"
+}
+
+test "indent keeps text off the start of a row" {
+    assert indent("a\nb") == "a\n  b"
+    assert indent("a\r\nb\rc") == "a\n  b\n  c"
+    assert indent("x\u{85}y\u{2028}z\u{2029}") == "x\n  y\n  z\n  "
+    assert indent("\n\n") == "\n  \n  "
+    assert indent("plain") == "plain"
+}
+
+test "sizes read in KB and MB" {
+    assert size(0) == "0 KB"
+    assert size(1) == "1 KB"
+    assert size(1023) == "1 KB"
+    assert size(1024) == "1 KB"
+    assert size(1025) == "2 KB"
+    assert size(1048575) == "1024 KB"
+    assert size(1048576) == "1.0 MB"
+    assert size(1101004) == "1.0 MB"
+    assert size(1101005) == "1.1 MB"
+    assert size(1310720) == "1.3 MB"
+    assert size(1363149) == "1.3 MB"
+    assert size(1073741824) == "1024.0 MB"
+    assert size(5368709121) == "5120.0 MB"
+}
+
+test "quote is JSON.stringify" {
+    assert quote("plain") == "\"plain\""
+    assert quote("a\"b\\c") == "\"a\\\"b\\\\c\""
+    assert quote("\u{8}\u{c}\n\r\t") == "\"\\b\\f\\n\\r\\t\""
+    assert quote("\u{0}\u{1f}\u{7f}") == "\"\\u0000\\u001f\u{7f}\""
+    assert quote("é\u{2028}\u{2029}😀") == "\"é\u{2028}\u{2029}😀\""
+    assert quote("$$x") == "\"$$x\""
+}
+
+test "lengths count UTF-16 units" {
+    assert utf16_len("") == 0
+    assert utf16_len("abc") == 3
+    assert utf16_len("é한") == 2
+    assert utf16_len("😀a𠀋") == 5
+}
+
+test "words split on white space, quotes kept together" {
+    let w0 = shell_words("hex transcribe")?
+    assert w0.len() == 2
+    assert w0[0] == "hex"
+    assert w0[1] == "transcribe"
+    let w1 = shell_words("  whisper  --model \"large v3\"  -f txt ")?
+    assert w1.len() == 5
+    assert w1[0] == "whisper"
+    assert w1[1] == "--model"
+    assert w1[2] == "large v3"
+    assert w1[3] == "-f"
+    assert w1[4] == "txt"
+    let w2 = shell_words("'/opt/my tools/stt' --x='a b'c")?
+    assert w2.len() == 2
+    assert w2[0] == "/opt/my tools/stt"
+    assert w2[1] == "--x=a bc"
+    let w3 = shell_words("a \"\" b")?
+    assert w3.len() == 3
+    assert w3[0] == "a"
+    assert w3[1] == ""
+    assert w3[2] == "b"
+    let w4 = shell_words("say \"it's\"")?
+    assert w4.len() == 2
+    assert w4[0] == "say"
+    assert w4[1] == "it's"
+    let w5 = shell_words("'say \"x\"'")?
+    assert w5.len() == 1
+    assert w5[0] == "say \"x\""
+    let w6 = shell_words("C:\\Program Files\\x.exe")?
+    assert w6.len() == 2
+    assert w6[0] == "C:\\Program"
+    assert w6[1] == "Files\\x.exe"
+    let w7 = shell_words("a\u{a0}b\tc\nd")?
+    assert w7.len() == 4
+    assert w7[0] == "a"
+    assert w7[1] == "b"
+    assert w7[2] == "c"
+    assert w7[3] == "d"
+    let w8 = shell_words("")?
+    assert w8.len() == 0
+    let w9 = shell_words("   ")?
+    assert w9.len() == 0
+}
+
+test "shell_words refuses an unbalanced quote" {
+    let m0 = try { let _ = shell_words("a \"b")?; "" } catch { opentg.Failed { message } => message }
+    assert m0 == "Unbalanced quote in the transcribe command: a \"b"
+    let m1 = try { let _ = shell_words("it's")?; "" } catch { opentg.Failed { message } => message }
+    assert m1 == "Unbalanced quote in the transcribe command: it's"
+    let m2 = try { let _ = shell_words("\"a\" 'b")?; "" } catch { opentg.Failed { message } => message }
+    assert m2 == "Unbalanced quote in the transcribe command: \"a\" 'b"
+    let m3 = try { let _ = shell_words("x\"'")?; "" } catch { opentg.Failed { message } => message }
+    assert m3 == "Unbalanced quote in the transcribe command: x\"'"
+}
+
+test "wrap breaks at 100 columns" {
+    assert wrap("Ciao, come va? Ciao, come va? Ciao, come va? Ciao, come va? Ciao, come va? Ciao, come va? Ciao, come va? Ciao, come va? Ciao, come va? Ciao, come va? Ciao, come va? Ciao, come va? Ciao, come va? Ciao, come va? Ciao, come va? Ciao, come va? Ciao, come va? Ciao, come va? Ciao, come va? Ciao, come va? ") == "Ciao, come va? Ciao, come va? Ciao, come va? Ciao, come va? Ciao, come va? Ciao, come va? Ciao, come\nva? Ciao, come va? Ciao, come va? Ciao, come va? Ciao, come va? Ciao, come va? Ciao, come va? Ciao,\ncome va? Ciao, come va? Ciao, come va? Ciao, come va? Ciao, come va? Ciao, come va? Ciao, come va?"
+    assert wrap("xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx") == "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+    assert wrap("xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx tail") == "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\ntail"
+    assert wrap("a yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy b zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz c") == "a\nyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy\nb\nzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz\nc"
+    assert wrap("parola parola parola parola parola parola parola parola parola parola parola parola parola parola ab\nsecond line\n\nthird    wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww") == "parola parola parola parola parola parola parola parola parola parola parola parola parola parola ab\nsecond line\nthird   \nwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww"
+    assert wrap("  😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀   ") == "😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀\n😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀"
+    assert wrap("😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀 fine") == "😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀\nfine"
+    assert wrap("ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab c d") == "ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab c\nd"
+    assert wrap("") == ""
+}

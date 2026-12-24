@@ -1,0 +1,161 @@
+namespace opentg.big
+
+/// Limbs of a 2048-bit number, the least significant first.
+pub const LIMBS: u64 = 32
+
+/// Arithmetic modulo an odd number of up to 2048 bits, in Montgomery form.
+pub struct Mod { n: [u64; 32], inv: u64, r2: [u64; 32] }
+
+/// A big-endian number of at most 256 significant bytes.
+pub fn from_bytes(d: [u8]) -> [u64; 32] {
+    let out: [u64; 32] = [0; 32]
+    for i in 0..d.len {
+        let byte = d[d.len - 1 - i].to_u64()
+        if i < 256 { out[i / 8] |= byte << ((i % 8) * 8) }
+    }
+    out
+}
+
+/// 256 big-endian bytes.
+pub fn to_bytes(x: [u64; 32]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(256)
+    for i in 0..256 {
+        let at = 255 - i
+        out.push(((x[at / 8] >> ((at % 8) * 8)) & 255).to_u8())
+    }
+    out
+}
+
+pub fn less(a: [u64; 32], b: [u64; 32]) -> bool {
+    for i in 0..32 {
+        if a[31 - i] != b[31 - i] { return a[31 - i] < b[31 - i] }
+    }
+    false
+}
+
+pub fn sub(a: [u64; 32], b: [u64; 32]) -> [u64; 32] {
+    let out: [u64; 32] = [0; 32]
+    let borrow = false
+    for i in 0..32 {
+        let (v, next) = a[i].borrowing_sub(b[i], borrow)
+        out[i] = v
+        borrow = next
+    }
+    out
+}
+
+/// Keeps `a - n` when it did not go below zero (or `high` says `a` had one more bit), `a` otherwise, without a branch.
+priv fn reduce(a: [u64; 32], high: u64, n: [u64; 32]) -> [u64; 32] {
+    let less: [u64; 32] = [0; 32]
+    let borrow = false
+    for i in 0..32 {
+        let (v, next) = a[i].borrowing_sub(n[i], borrow)
+        less[i] = v
+        borrow = next
+    }
+    let keep = std.crypto.ct_mask_u64((if borrow { 1u64 } else { 0u64 }) & (high ^ 1))
+    let out: [u64; 32] = [0; 32]
+    for i in 0..32 { out[i] = std.crypto.ct_pick_u64(keep, a[i], less[i]) }
+    out
+}
+
+pub fn Mod.new(n: [u64; 32]) -> Mod requires n[0] % 2 == 1 {
+    let inv: u64 = 1
+    for _ in 0..6 { inv = inv.wrapping_mul(2u64.wrapping_sub(n[0].wrapping_mul(inv))) }
+    // 2^4096 mod n, by doubling.
+    let r2: [u64; 32] = [0; 32]
+    r2[0] = 1
+    for _ in 0..4096 {
+        let carry: u64 = 0
+        for i in 0..32 {
+            let v = r2[i]
+            r2[i] = (v << 1) | carry
+            carry = v >> 63
+        }
+        r2 = if carry == 1 || !less(r2, n) { sub(r2, n) } else { r2 }
+    }
+    Mod { n, inv: inv.wrapping_neg(), r2 }
+}
+
+/// a * b / 2^2048 mod n.
+priv fn mont(m: Mod, a: [u64; 32], b: [u64; 32]) -> [u64; 32] {
+    let t: [u64; 34] = [0; 34]
+    for i in 0..32 {
+        let bi = b[i]
+        let carry: u64 = 0
+        for j in 0..32 {
+            let w = std.u64.mul_wide(a[j], bi)
+            let (lo, c1) = w.lo.carrying_add(t[j], false)
+            let (lo2, c2) = lo.carrying_add(carry, false)
+            t[j] = lo2
+            carry = w.hi + (if c1 { 1u64 } else { 0u64 }) + (if c2 { 1u64 } else { 0u64 })
+        }
+        let (s, c) = t[32].carrying_add(carry, false)
+        t[32] = s
+        t[33] = if c { 1 } else { 0 }
+
+        let q = t[0].wrapping_mul(m.inv)
+        let w0 = std.u64.mul_wide(q, m.n[0])
+        let (_, c0) = w0.lo.carrying_add(t[0], false)
+        carry = w0.hi + (if c0 { 1u64 } else { 0u64 })
+        for j in 1..32 {
+            let w = std.u64.mul_wide(q, m.n[j])
+            let (lo, c1) = w.lo.carrying_add(t[j], false)
+            let (lo2, c2) = lo.carrying_add(carry, false)
+            t[j - 1] = lo2
+            carry = w.hi + (if c1 { 1u64 } else { 0u64 }) + (if c2 { 1u64 } else { 0u64 })
+        }
+        let (s2, c3) = t[32].carrying_add(carry, false)
+        t[31] = s2
+        t[32] = t[33] + (if c3 { 1u64 } else { 0u64 })
+    }
+    let low: [u64; 32] = [0; 32]
+    for i in 0..32 { low[i] = t[i] }
+    reduce(low, t[32], m.n)
+}
+
+/// a * b mod n, for a and b below n.
+pub fn Mod.mul(m: Mod, a: [u64; 32], b: [u64; 32]) -> [u64; 32] { mont(m, mont(m, a, m.r2), b) }
+
+/// base ^ exponent mod n, for a base below n and a big-endian exponent of any length. Its time depends on the
+/// exponent's length only.
+pub fn Mod.pow(m: Mod, base: [u64; 32], exponent: [u8]) -> [u64; 32] {
+    let one: [u64; 32] = [0; 32]
+    one[0] = 1
+    let table: Vec<[u64; 32]> = Vec.with_capacity(16)
+    table.push(mont(m, one, m.r2))
+    let first = mont(m, base, m.r2)
+    for i in 1..16 { table.push(mont(m, table[i - 1], first)) }
+    let acc = table[0]
+    for i in 0..exponent.len * 2 {
+        for _ in 0..4 { acc = mont(m, acc, acc) }
+        let byte = exponent[i / 2]
+        let digit = (if i % 2 == 0 { byte >> 4 } else { byte & 15 }).to_u64()
+        let pick: [u64; 32] = [0; 32]
+        for k in 0..16 {
+            let mask = std.crypto.ct_mask_u64(std.crypto.ct_is_zero_u64(k ^ digit))
+            for j in 0..32 { pick[j] |= table[k][j] & mask }
+        }
+        acc = mont(m, acc, pick)
+    }
+    mont(m, acc, one)
+}
+
+/// a + b * c as big-endian bytes, with room for every carry.
+pub fn mul_add(a: [u8], b: [u8], c: [u8]) -> Vec<u8> {
+    let size = (if a.len > b.len + c.len { a.len } else { b.len + c.len }) + 1
+    let sum: Vec<u64> = Vec.with_capacity(size)
+    for i in 0..size { sum.push(if i < a.len { a[a.len - 1 - i].to_u64() } else { 0 }) }
+    for i in 0..b.len {
+        for j in 0..c.len { sum[i + j] += b[b.len - 1 - i].to_u64() * c[c.len - 1 - j].to_u64() }
+    }
+    let out: Vec<u8> = []
+    let carry: u64 = 0
+    for i in 0..size {
+        carry += sum[i]
+        out.push((carry & 255).to_u8())
+        carry >>= 8
+    }
+    out.reverse()
+    out
+}

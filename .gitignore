@@ -3,3 +3,5 @@ window/target
 .nsh
 dist
 build
+.blood
+/opentg

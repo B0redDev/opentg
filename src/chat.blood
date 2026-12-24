@@ -1,0 +1,315 @@
+// How chats and messages read on a terminal.
+namespace opentg.chat
+
+pub const SERVICE_CHAT: i64 = 777000
+
+pub fn label(p: opentg.tg.Peer) -> str {
+    if p.myself { return "Saved Messages" }
+    let name = opentg.text.plain(p.name)
+    if p.username.is_empty() { name } else { "$name (@${p.username})" }
+}
+
+pub fn name_of(p: opentg.tg.Peer) -> str { if p.myself { "Saved Messages" } else { opentg.text.plain(p.name) } }
+
+priv fn named(id: i64) -> str needs { opentg.tg.Tg } {
+    match opentg.tg.Tg.peer(id) { .Some(p) => opentg.text.plain(p.name), .None => "Unknown" }
+}
+
+/// Who wrote a message: a channel's own posts have no author but the channel.
+pub fn sender(m: opentg.tl.Value) -> str needs { opentg.tg.Tg } {
+    if m.at("from_id") is .Some(from) { return named(opentg.tg.id_of(from)) }
+    named(chat_of(m))
+}
+
+pub fn chat_of(m: opentg.tl.Value) -> i64 {
+    match m.at("peer_id") { .Some(p) => opentg.tg.id_of(p), .None => 0 }
+}
+
+/// A file or other thing attached to a message; `location` is what a download asks for.
+pub struct Media { kind: str, name: str, size: i64, seconds: Option<i64>, emoji: str, mime: str, dc: i64, location: Option<opentg.tl.Value> }
+
+priv fn bare(kind: str) -> Option<Media> {
+    .Some(Media { kind: kind.clone(), name: "", size: 0, seconds: .None, emoji: "", mime: "", dc: 0, location: .None })
+}
+
+pub fn media_of(m: opentg.tl.Value) -> Option<Media> {
+    let .Some(a) = m.at("media") else { return .None }
+    match a.name() {
+        "messageMediaPhoto" => { if a.at("photo") is .Some(p) { return photo(p) }; .None }
+        "messageMediaDocument" => { if a.at("document") is .Some(d) { return document(d) }; .None }
+        "messageMediaDice" => bare("dice")
+        "messageMediaContact" => bare("contact")
+        "messageMediaGeo" => bare("location")
+        "messageMediaGeoLive" => bare("live_location")
+        "messageMediaGame" => bare("game")
+        "messageMediaVenue" => bare("venue")
+        "messageMediaPoll" => bare("poll")
+        "messageMediaInvoice" => bare("invoice")
+        "messageMediaStory" => bare("story")
+        "messageMediaPaidMedia" => bare("paid")
+        "messageMediaToDo" => bare("todo")
+        "messageMediaWidget" => bare("widget")
+        _ => .None
+    }
+}
+
+priv fn location(kind: str, v: opentg.tl.Value, thumb: str) -> Option<opentg.tl.Value> {
+    .Some(opentg.tl.obj(kind, [
+        opentg.tl.int("id", v.num("id")), opentg.tl.int("access_hash", v.num("access_hash")),
+        opentg.tl.raw("file_reference", v.bin("file_reference")), opentg.tl.text("thumb_size", thumb),
+    ]))
+}
+
+priv fn photo(p: opentg.tl.Value) -> Option<Media> {
+    if !p.is("photo") { return .None }
+    let size: i64 = -1
+    let thumb = ""
+    for s in p.list("sizes") {
+        if s.is("photoSizeProgressive") {
+            size = 0
+            for n in s.list("sizes") { if n is .Int(x) { if x > size { size = x } } }
+            thumb = s.str("type")
+            break
+        }
+        if s.is("photoSize") && s.num("size") > size {
+            size = s.num("size")
+            thumb = s.str("type")
+        }
+    }
+    .Some(Media {
+        kind: "photo", name: "", size: if size < 0 { 0 } else { size }, seconds: .None, emoji: "", mime: "image/jpeg", dc: p.num("dc_id"),
+        location: location("inputPhotoFileLocation", p, thumb),
+    })
+}
+
+priv fn document(d: opentg.tl.Value) -> Option<Media> {
+    if !d.is("document") { return .None }
+    let out = Media {
+        kind: "", name: "", size: d.num("size"), seconds: .None, emoji: "", mime: d.str("mime_type"), dc: d.num("dc_id"),
+        location: location("inputDocumentFileLocation", d, ""),
+    }
+    for a in d.list("attributes") {
+        if a.is("documentAttributeFilename") { out.name = a.str("file_name") }
+        if a.is("documentAttributeSticker") || a.is("documentAttributeCustomEmoji") {
+            out.kind = "sticker"
+            out.emoji = a.str("alt")
+            out.seconds = .None
+        }
+        if !out.kind.is_empty() { continue }
+        if a.is("documentAttributeAudio") {
+            out.kind = if a.has("voice") { "voice" } else { "audio" }
+            out.seconds = .Some(a.num("duration"))
+        } else if a.is("documentAttributeVideo") {
+            out.kind = "video"
+            out.seconds = .Some((a.real("duration") + 0.5).floor().to_i64())
+        } else if a.is("documentAttributeImageSize") && out.mime == "image/gif" {
+            out.kind = "video"
+            out.seconds = .Some(0)
+        }
+    }
+    if out.kind.is_empty() { out.kind = "document" }
+    .Some(out)
+}
+
+/// The attachment in square brackets, before the text.
+pub fn media(m: opentg.tl.Value) -> str {
+    let .Some(a) = media_of(m) else { return "" }
+    let out = "[${a.kind}"
+    if !a.name.is_empty() { out.push(" ${opentg.text.plain(a.name)}") }
+    if a.size > 0 { out.push(" ${opentg.text.size(a.size.to_u64())}") }
+    if a.seconds is .Some(s) { out.push(" ${s}s") }
+    if a.kind == "sticker" { out.push(" ${a.emoji}") }
+    out.push("] ")
+    out
+}
+
+/// The topic a message sits in, when its forum keeps it outside General.
+pub fn topic_of(m: opentg.tl.Value) -> i64 {
+    let .Some(r) = m.at("reply_to") else { return 0 }
+    if !r.is("messageReplyHeader") || !r.has("forum_topic") { return 0 }
+    if r.has("reply_to_top_id") { r.num("reply_to_top_id") } else { r.num("reply_to_msg_id") }
+}
+
+/// The message this one answers. In a forum the reply header also names the topic, which is no answer.
+pub fn answered(m: opentg.tl.Value) -> i64 {
+    let .Some(r) = m.at("reply_to") else { return 0 }
+    if !r.is("messageReplyHeader") || r.has("reply_from") { return 0 }
+    let id = r.num("reply_to_msg_id")
+    if id == topic_of(m) { 0 } else { id }
+}
+
+/// A message's text with its attachment, or what a service message says happened.
+pub fn content(m: opentg.tl.Value) -> str {
+    if m.is("messageService") { "[${action(m)}]" } else { "${media(m)}${m.str("message")}" }
+}
+
+pub fn line(m: opentg.tl.Value, with_chat: bool, with_topic: bool, quoted: Option<view opentg.tl.Value>) -> str needs { opentg.tg.Tg, std.sys.Clock } {
+    let notes: Vec<str> = []
+    let topic = topic_of(m)
+    if with_topic && topic != 0 { notes.push("topic $topic") }
+    let reply = answered(m)
+    if reply != 0 {
+        notes.push(match quoted {
+            .Some(q) => "reply to #$reply «${opentg.text.clip("${media(q)}${q.str("message")}", 60)}»"
+            .None => "reply to #$reply"
+        })
+    }
+    if m.at("fwd_from") is .Some(f) {
+        let from = if f.has("from_name") { opentg.text.plain(f.str("from_name")) } else if f.at("from_id") is .Some(id) { named(opentg.tg.id_of(id)) } else { "Unknown" }
+        notes.push("forwarded from $from")
+    }
+    if m.is("message") && m.num("edit_date") != 0 { notes.push("edited") }
+
+    let out = "#${m.num("id")} ${opentg.text.when(m.num("date"))}"
+    if with_chat {
+        let id = chat_of(m)
+        let chat = match opentg.tg.Tg.peer(id) { .Some(p) => label(p), .None => "Unknown" }
+        out.push(" in $id $chat,")
+    }
+    out.push(if m.has("out") { " me" } else { " ${sender(m)}" })
+    if !notes.is_empty() { out.push(" (${std.text.join(notes, ", ")})") }
+    out.push(": ")
+    out.push(if m.is("messageService") { content(m) } else { opentg.text.indent(content(m)) })
+    if m.at("reactions") is .Some(r) {
+        let all: Vec<str> = []
+        for x in r.list("results") {
+            let sign = match x.at("reaction") {
+                .Some(e) => if e.is("reactionEmoji") { e.str("emoticon") } else if e.is("reactionPaid") { "⭐" } else { "custom" }
+                .None => "custom"
+            }
+            all.push("$sign${x.num("count")}")
+        }
+        if !all.is_empty() { out.push(" {${std.text.join(all, " ")}}") }
+    }
+    out
+}
+
+pub fn preview(last: Option<view opentg.tl.Value>) -> str needs { opentg.tg.Tg, std.sys.Clock } {
+    let .Some(m) = last else { return "" }
+    let from = if m.has("out") { "me" } else { sender(m) }
+    "${opentg.text.when(m.num("date"))} $from: ${opentg.text.clip("${media(m)}${m.str("message")}", 80)}"
+}
+
+/// A chat of the chats list.
+pub struct Dialog { raw: opentg.tl.Value, last: Option<opentg.tl.Value>, peer: opentg.tg.Peer }
+
+pub fn Dialog.unread(d: Dialog) -> i64 { d.raw.num("unread_count") }
+pub fn Dialog.mentions(d: Dialog) -> i64 { d.raw.num("unread_mentions_count") }
+
+// mtcute's own `isUnread` wants more than one unread message, so it misses a chat with exactly one.
+pub fn Dialog.is_unread(d: Dialog) -> bool { d.raw.has("unread_mark") || d.unread() > 0 }
+
+pub fn Dialog.muted(d: Dialog, now: i64) -> bool {
+    let .Some(s) = d.raw.at("notify_settings") else { return false }
+    if s.at("mute_until") is .Some(_) { return s.num("mute_until") > now }
+    s.has("silent")
+}
+
+/// What `chats --unread` lists: unread, and when muted only if it mentions the user.
+pub fn Dialog.needs_reading(d: Dialog, muted: bool, now: i64) -> bool {
+    d.peer.id != SERVICE_CHAT && d.is_unread() && (muted || !d.muted(now) || d.mentions() > 0)
+}
+
+pub fn now() -> i64 needs { std.sys.Clock } { std.time.wall_ns() / 1_000_000_000 }
+
+pub fn Dialog.row(d: Dialog) -> str needs { opentg.tg.Tg, std.sys.Clock } {
+    let info: Vec<str> = [d.peer.kind.clone()]
+    if d.peer.forum { info.push("forum") }
+    if d.is_unread() { info.push("${d.unread()} unread") }
+    if d.mentions() > 0 { info.push("mentioned") }
+    if d.muted(now()) { info.push("muted") }
+    if d.raw.num("folder_id") == 1 { info.push("archived") }
+    "${d.peer.id}\t${label(d.peer)}\t${std.text.join(info, ", ")}\t${preview(view_of(d.last))}"
+}
+
+priv fn view_of(x: Option<opentg.tl.Value>) -> Option<view opentg.tl.Value> {
+    match x { .Some(v) => .Some(v), .None => .None }
+}
+
+pub fn parse_dialogs(v: opentg.tl.Value) -> Vec<Dialog> needs { opentg.tg.Tg } {
+    let out: Vec<Dialog> = []
+    for d in v.list("dialogs") {
+        if !d.is("dialog") { continue }
+        let .Some(p) = d.at("peer") else { continue }
+        let id = opentg.tg.id_of(p)
+        let .Some(peer) = opentg.tg.Tg.peer(id) else { continue }
+        let last: Option<opentg.tl.Value> = .None
+        for m in v.list("messages") { if !m.is("messageEmpty") && chat_of(m) == id { last = .Some(m.clone()) } }
+        out.push(Dialog { raw: d.clone(), last, peer })
+    }
+    out
+}
+
+/// What a service message is about, in the words mtcute used.
+priv fn action(m: opentg.tl.Value) -> str {
+    let .Some(a) = m.at("action") else { return "undefined" }
+    match a.name() {
+        "messageActionChatCreate" => "chat_created"
+        "messageActionChannelCreate" => "channel_created"
+        "messageActionChatMigrateTo" => "chat_migrate_to"
+        "messageActionChannelMigrateFrom" => "channel_migrate_from"
+        "messageActionPinMessage" => "message_pinned"
+        "messageActionHistoryClear" => "history_cleared"
+        "messageActionContactSignUp" => "contact_joined"
+        "messageActionChatEditTitle" => "title_changed"
+        "messageActionChatEditPhoto" => "photo_changed"
+        "messageActionChatDeletePhoto" => "photo_deleted"
+        "messageActionChatAddUser" => "users_added"
+        "messageActionChatDeleteUser" => {
+            if m.at("from_id") is .Some(f) { if f.is("peerUser") && f.num("user_id") == a.num("user_id") { return "user_left" } }
+            "user_removed"
+        }
+        "messageActionChatJoinedByLink" => "user_joined_link"
+        "messageActionChatJoinedByRequest" => "user_joined_approved"
+        "messageActionChatJoinedViaCommunity" => "user_joined_community"
+        "messageActionPaymentSentMe" => "payment_received"
+        "messageActionPaymentSent" => "payment_sent"
+        "messageActionPhoneCall" => "call"
+        "messageActionGeoProximityReached" => "geo_proximity"
+        "messageActionGroupCall" => if a.num("duration") != 0 { "group_call_ended" } else { "group_call_started" }
+        "messageActionInviteToGroupCall" => "group_call_invite"
+        "messageActionSetMessagesTTL" => "ttl_changed"
+        "messageActionTopicCreate" => "topic_created"
+        "messageActionTopicEdit" => "topic_edited"
+        "messageActionCustomAction" => "custom"
+        "messageActionSetChatTheme" => "theme_changed"
+        "messageActionWebViewDataSent" => "webview_sent"
+        "messageActionWebViewDataSentMe" => "webview_received"
+        "messageActionGiftPremium" => "premium_gifted"
+        "messageActionSuggestProfilePhoto" => "photo_suggested"
+        "messageActionRequestedPeerSentMe" => "peer_sent"
+        "messageActionRequestedPeer" => "peer_chosen"
+        "messageActionSetChatWallPaper" => "wallpaper_changed"
+        "messageActionGiveawayLaunch" => "giveaway_started"
+        "messageActionGiveawayResults" => "giveaway_ended"
+        "messageActionGiftStars" => "stars_gifted"
+        "messageActionPrizeStars" => "stars_prize"
+        "messageActionStarGift" => if a.has("prepaid_upgrade") { "star_gift_upgrade_paid" } else { "star_gift_sent" }
+        "messageActionStarGiftUnique" => {
+            if a.has("assigned") { "star_gift_assigned" } else if a.has("craft") { "star_gift_crafted" } else if a.has("from_offer") { "star_gift_bought_offer" }
+            else if a.at("resale_amount") is .Some(_) { "star_gift_bought_resale" } else if a.has("upgrade") { "star_gift_upgraded" } else { "star_gift_transferred" }
+        }
+        "messageActionPaidMessagesPrice" => "messages_paid"
+        "messageActionPaidMessagesRefunded" => "messages_refunded"
+        "messageActionGiftTon" => "ton_gift"
+        "messageActionSuggestedPostApproval" => {
+            if a.has("rejected") { "suggested_post_declined" } else if a.has("balance_too_low") { "suggested_post_approval_failed" } else { "suggested_post_approved" }
+        }
+        "messageActionSuggestedPostSuccess" => "suggested_post_paid"
+        "messageActionSuggestedPostRefund" => "suggested_post_refunded"
+        // The others are named after their constructor: messageActionScreenshotTaken is screenshot_taken.
+        _ => snake(a.name())
+    }
+}
+
+priv fn snake(name: str) -> str {
+    let out = ""
+    let from: u64 = if name.starts_with("messageAction") { 13 } else { 0 }
+    let tail: view str = name[from..]
+    for i in 0..tail.len() {
+        let b = tail.byte(i)
+        if b >= 'A' && b <= 'Z' && i > 0 { out.push("_") }
+        out.push(std.text.from_scalar(std.text.ascii_lower(b).to_u32()))
+    }
+    out
+}

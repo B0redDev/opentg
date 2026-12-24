@@ -1,0 +1,162 @@
+// Files on their way to and from Telegram.
+namespace opentg.files
+
+/// A file to send, read before the user is asked, so that what goes is what they approved.
+/// ponytail: held in memory until it is sent; stream from a private copy if large videos matter.
+pub struct Pinned {
+    bytes: std.bytes.Bytes
+    /// Where it really is, links resolved: the window shows this.
+    path: str
+    name: str
+}
+
+const PART: u64 = 524288
+const BIG: u64 = 10_485_760
+/// 4000 parts: the most an account without Premium can send.
+const LARGEST: u64 = 4000 * PART
+pub const DOWNLOAD_LIMIT: i64 = 1024 * 1024 * 1024
+
+priv fn base(path: str) -> str {
+    let parts = path.split("/")
+    parts[parts.len() - 1].clone()
+}
+
+pub fn pin(path: str) -> Pinned needs { std.sys.Fs } fails { opentg.Failed } {
+    if !path.starts_with("/") { fail opentg.requests.failed("No file at absolute path $path") }
+    // Non-blocking, so that a pipe named as a file cannot hang the daemon.
+    let fd = try { std.sys.Fs.open(path, .ReadNonBlock)? } catch { std.sys.IoError { .. } => fail opentg.requests.failed("No file at absolute path $path") }
+    defer std.sys.Fs.close_quiet(move fd)
+    let odd = "$path is not a regular file, or it changed while it was opened."
+    try {
+        let opened = std.sys.Fs.stat_fd(fd)?
+        let real = std.sys.Fs.resolve(path)?
+        let named = std.sys.Fs.stat(real)?
+        if !(opened.kind is .File) || opened.inode != named.inode || opened.dev != named.dev { fail opentg.requests.failed(odd) }
+        if opened.len > LARGEST { fail opentg.requests.failed("$path is ${opentg.text.size(opened.len)}: Telegram takes files of up to ${opentg.text.size(LARGEST)}.") }
+        let bytes = std.bytes.Bytes.with_capacity(opened.len)
+        while std.sys.Fs.read_some(fd, mut bytes)? > 0 {
+            if bytes.len() > LARGEST { fail opentg.requests.failed(odd) }
+        }
+        Pinned { bytes, path: real, name: base(path) }
+    } catch {
+        std.sys.IoError { .. } => fail opentg.requests.failed(odd)
+        opentg.Failed { message } => fail opentg.requests.failed(message)
+    }
+}
+
+/// Uploads a file; the answer is what a message carries.
+pub fn upload(p: Pinned, uncompressed: bool) -> opentg.tl.Value needs { opentg.tg.Tg, std.sys.Random } fails { opentg.Failed } {
+    let id = opentg.requests.random_id()?
+    let size = p.bytes.len()
+    if size == 0 { fail opentg.requests.failed("${p.path} is empty: Telegram takes no empty files.") }
+    let parts = (size + PART - 1) / PART
+    let big = size > BIG
+    for i in 0..parts {
+        let end = if (i + 1) * PART < size { (i + 1) * PART } else { size }
+        let fields: Vec<opentg.tl.Field> = [
+            opentg.tl.int("file_id", id), opentg.tl.int("file_part", i.to_i64()), opentg.tl.raw("bytes", p.bytes.view_range(i * PART, end)),
+        ]
+        if big { fields.push(opentg.tl.int("file_total_parts", parts.to_i64())) }
+        let done = opentg.requests.call(if big { "upload.saveBigFilePart" } else { "upload.saveFilePart" }, fields)?
+        if !(done is .Bool(true)) { fail opentg.requests.failed("Telegram did not take part $i of ${p.path}.") }
+    }
+    let file: Vec<opentg.tl.Field> = [opentg.tl.int("id", id), opentg.tl.int("parts", parts.to_i64()), opentg.tl.text("name", p.name)]
+    if !big { file.push(opentg.tl.text("md5_checksum", "")) }
+    opentg.tl.obj("inputMediaUploadedDocument", [
+        opentg.tl.yes("force_file", uncompressed),
+        opentg.tl.f("file", opentg.tl.obj(if big { "inputFileBig" } else { "inputFile" }, file)),
+        opentg.tl.text("mime_type", opentg.mime.guess(p.bytes)),
+        opentg.tl.f("attributes", .List([opentg.tl.obj("documentAttributeFilename", [opentg.tl.text("file_name", p.name)])])),
+    ])
+}
+
+/// A file Telegram already holds, to be sent in an album.
+pub fn again(m: opentg.tl.Value) -> opentg.tl.Value fails { opentg.Failed } {
+    for (field, kind, media) in [("photo", "inputPhoto", "inputMediaPhoto"), ("document", "inputDocument", "inputMediaDocument")] {
+        if m.at(field) is .Some(x) {
+            return opentg.tl.obj(media, [opentg.tl.f("id", opentg.tl.obj(kind, [
+                opentg.tl.int("id", x.num("id")), opentg.tl.int("access_hash", x.num("access_hash")), opentg.tl.raw("file_reference", x.bin("file_reference")),
+            ]))])
+        }
+    }
+    fail opentg.requests.failed("Telegram did not take one of the files.")
+}
+
+/// The attachment of a message, when it is a file.
+pub fn locate(chat: i64, id: i64) -> opentg.chat.Media needs { opentg.tg.Tg } fails { opentg.Failed } {
+    let found = opentg.requests.by_id(chat, [id], false)?
+    if found[0] is .Some(m) {
+        if opentg.chat.media_of(m) is .Some(a) { if a.location is .Some(_) { return a } }
+    }
+    fail opentg.requests.failed("Message #$id has no downloadable file.")
+}
+
+pub fn save(chat: i64, id: i64, a: opentg.chat.Media) -> str needs { opentg.tg.Tg, std.sys.Fs, std.sys.Random } fails { opentg.Failed } {
+    if a.size > DOWNLOAD_LIMIT {
+        fail opentg.requests.failed("Message #$id holds ${opentg.text.size(a.size.to_u64())}; downloads stop at ${opentg.text.size(DOWNLOAD_LIMIT.to_u64())}.")
+    }
+    let extension = if a.kind == "photo" { "jpg" } else { base(a.mime) }
+    // The file name comes from the sender: keep one plain segment of it.
+    let name = opentg.text.safe_name(if a.name.is_empty() { "${a.kind}.$extension" } else { a.name })
+    let root = opentg.tg.Tg.settings().downloads
+    let dir = "$root/$chat"
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        // Writing follows links: refuse a folder that leads out of the downloads, and a file that is not a plain file.
+        let real = std.sys.Fs.resolve(dir)?
+        if !real.starts_with("${std.sys.Fs.resolve(root)?}/") { fail opentg.requests.failed("$dir leads outside $root: nothing was downloaded.") }
+        let path = "$real/$id-$name"
+        if std.sys.Fs.exists(path)? {
+            if !(std.sys.Fs.stat(path)?.kind is .File) { fail opentg.requests.failed("$path exists and is not a plain file (a link, say): nothing was downloaded.") }
+        }
+        // Beside its place first: a download cut short leaves nothing that looks whole.
+        let part = "$path.${opentg.requests.random_id()?}.part"
+        fetch(a, part)?
+        std.sys.Fs.rename(part, path)?
+        path
+    } catch {
+        std.sys.IoError { kind, path } => fail opentg.requests.failed("Could not save the file in $dir: ${reason(kind)} ($path).")
+        opentg.Failed { message } => fail opentg.requests.failed(message)
+    }
+}
+
+pub fn reason(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "not found"
+        .Denied => "permission denied"
+        .Exists => "it exists already"
+        .Other { code } => if code == 28 { "the disk is full" } else { "system error $code" }
+        _ => "it cannot be used"
+    }
+}
+
+priv fn fetch(a: opentg.chat.Media, path: str) needs { opentg.tg.Tg, std.sys.Fs } fails { std.sys.IoError, opentg.Failed } {
+    let .Some(place) = a.location else { fail opentg.requests.failed("The message has no downloadable file.") }
+    let fd = std.sys.Fs.open(path, .CreateNew)?
+    defer std.sys.Fs.close_quiet(move fd)
+    errdefer { let _ = try std.sys.Fs.remove(path) }
+    let dc = a.dc
+    let at: i64 = 0
+    loop {
+        let got = try opentg.tg.Tg.invoke(dc, opentg.tl.obj("upload.getFile", [
+            opentg.tl.f("location", place.clone()), opentg.tl.int("offset", at), opentg.tl.int("limit", PART.to_i64()),
+        ]))
+        match move got {
+            .Err(e) => {
+                // The file is in another data center than the message said.
+                let .Some(to) = (try e.message.find("FILE_MIGRATE_")).ok() else { fail e }
+                let next = ((try std.num.parse_i64(e.message[to + 13..])).ok()) ?? 0
+                if next == 0 || next == dc { fail e }
+                dc = next
+            }
+            .Ok(v) => {
+                if !v.is("upload.file") { fail opentg.requests.failed("Telegram sends this file through a server opentg does not use.") }
+                let bytes = v.bin("bytes")
+                std.sys.Fs.write_all(fd, bytes)?
+                at += bytes.len().to_i64()
+                if bytes.len() < PART || (a.size > 0 && at >= a.size) { return }
+                if at > DOWNLOAD_LIMIT { fail opentg.requests.failed("The file is larger than Telegram said: stopped.") }
+            }
+        }
+    }
+}

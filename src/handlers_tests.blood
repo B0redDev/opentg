@@ -1,0 +1,413 @@
+namespace opentg.handlers
+
+priv fn go(tool: str, json: str) -> str needs { opentg.tg.Tg, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { opentg.Failed } {
+    let args = try std.json.Value.parse(json)
+    let .Ok(a) = args else { fail opentg.Failed { message: "BAD JSON in the test" } }
+    run("telegram_$tool", a, false)?
+}
+
+/// What the tool refuses with; "" when it does not.
+priv fn no(tool: str, json: str) -> str needs { opentg.tg.Tg, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    match try go(tool, json) { .Ok(_) => "", .Err(e) => e.message.clone() }
+}
+
+priv fn body_of(answer: str) -> str { let at = answer.find("\n") ?? 0; answer[at + 1..].clone() }
+
+const TO: str = "\"chat_id\":42,\"chat_name\":\"Mario Rossi (@mariorossi)\""
+
+test "a write is refused when chat_name is not the name behind chat_id" {
+    provide { opentg.fake.Fake("agent", "slip", true), std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Process.Test } {
+        assert no("send", "{\"chat_id\":42,\"chat_name\":\"Maria Rossi\",\"text\":\"hello\"}") == "Chat 42 is \"Mario Rossi (@mariorossi)\", not \"Maria Rossi\". Nothing was done."
+        assert opentg.fake.Spy.writes().is_empty()
+    }
+}
+
+test "a write with the exact label is sent once, to that chat, and logged" {
+    provide { opentg.fake.Fake("agent", "slip", true), std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Process.Test } {
+        opentg.fake.Spy.reply("messages.sendMessage", opentg.fake.made(7))
+        assert go("send", "{$TO,\"text\":\"hello\"}")? == "Sent #7 to Mario Rossi (@mariorossi)."
+        let sent = opentg.fake.Spy.writes()
+        assert sent.len() == 1
+        assert sent[0].str("message") == "hello"
+        assert !sent[0].has("silent") && !sent[0].has("reply_to") && !sent[0].has("schedule_date") && !sent[0].has("entities")
+        let .Some(to) = sent[0].at("peer") else { return }
+        assert to.is("inputPeerUser") && to.num("user_id") == 42 && to.num("access_hash") == 294
+        let log = std.sys.Fs.read_text("/writes.log")?
+        assert log.contains("\"tool\":\"telegram_send\",\"chat_id\":42,\"messages\":1,\"status\":\"attempt\",\"detail\":\"agent\"}\n")
+        assert log.contains("\"status\":\"sent\",\"detail\":\"Sent #7 to Mario Rossi (@mariorossi).\"}\n")
+    }
+}
+
+test "formatting, reply, topic, silence and time reach the request" {
+    provide { opentg.fake.Fake("agent", "slip", true), std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Process.Test } {
+        opentg.fake.Spy.reply("messages.sendMessage", opentg.fake.made(8))
+        opentg.fake.Spy.reply("channels.getMessages", opentg.fake.page([opentg.fake.message(-1000000000009, 3, "x", [])]))
+        let answer = go("send", "{\"chat_id\":-1000000000009,\"chat_name\":\"Test forum\",\"text\":\"  🎉 **ciao** [qui](https://x.y)\",\"markdown\":true,\"reply_to\":3,\"topic_id\":50,\"silent\":true,\"schedule\":\"2027-12-24T09:00\"}")?
+        assert answer == "Scheduled #8 to Test forum, topic 50 for 2027-12-24 09:00."
+        let m = opentg.fake.Spy.writes()[0].clone()
+        assert m.str("message") == "🎉 ciao qui"
+        assert m.has("silent") && m.num("schedule_date") == 1829638800
+        let e = m.list("entities")
+        assert e.len == 2
+        assert e[0].is("messageEntityBold") && e[0].num("offset") == 3 && e[0].num("length") == 4
+        assert e[1].is("messageEntityTextUrl") && e[1].num("offset") == 8 && e[1].str("url") == "https://x.y"
+        let .Some(r) = m.at("reply_to") else { return }
+        assert r.num("reply_to_msg_id") == 3 && r.num("top_msg_id") == 50
+    }
+}
+
+test "a schedule in the past or unreadable, and an empty send, are refused before anyone is asked" {
+    provide { opentg.fake.Fake("dialog", "slip", true), std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Fixed, std.sys.Process.Test } {
+        assert no("send", "{$TO,\"text\":\"hello\",\"schedule\":\"2020-01-01T09:00\"}").contains("in the future")
+        assert no("send", "{$TO,\"text\":\"hello\",\"schedule\":\"tomorrow\"}").contains("local date and time")
+        assert no("send", "{$TO,\"text\":\"hello\",\"schedule\":\"2099-02-31T09:00\"}").contains("local date and time")
+        assert no("send", "{$TO}") == "Nothing to send: give text or files."
+        assert opentg.fake.Spy.asked().is_empty() && opentg.fake.Spy.writes().is_empty()
+    }
+}
+
+test "writes stop at the hourly ceiling, counted in messages, and a failed one gives its place back" {
+    provide { opentg.fake.Fake("agent", "slip", true), std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Process.Test } {
+        opentg.fake.Spy.reply("messages.sendMessage", .Str("network"))
+        assert no("send", "{$TO,\"text\":\"hello\"}") == "network"
+        opentg.fake.Spy.reply("messages.sendMessage", opentg.fake.made(7))
+        for _ in 0..30 { let _ = go("send", "{$TO,\"text\":\"hello\"}")? }
+        assert no("send", "{$TO,\"text\":\"hello\"}") == "The ceiling is 30 messages an hour: 30 went in the last hour and this needs 1 more. Nothing was done."
+        std.sys.Clock.Test.advance(std.time.seconds(3601))
+        assert no("send", "{$TO,\"text\":\"hello\"}") == ""
+    }
+}
+
+test "a draft the user is writing is not overwritten unless asked, and replacing it waits for their yes" {
+    let busy = opentg.fake.peer_dialog(opentg.fake.Row { chat: 42, draft: "sto scrivendo" })
+    provide { opentg.fake.Fake("agent", "slip", true), std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Process.Test } {
+        opentg.fake.Spy.reply("messages.getPeerDialogs", busy)
+        opentg.fake.Spy.reply("messages.saveDraft", .Bool(true))
+        assert no("draft", "{$TO,\"text\":\"a draft\"}") == "Mario Rossi (@mariorossi) already holds a draft the user wrote. Pass replace to overwrite it."
+        assert opentg.fake.Spy.writes().is_empty()
+        assert go("draft", "{$TO,\"text\":\"a draft\",\"replace\":true}")? == "Draft left in Mario Rossi (@mariorossi): the user sends it from Telegram."
+        assert opentg.fake.Spy.writes()[0].str("message") == "a draft"
+    }
+    provide { opentg.fake.Fake("dialog", "slip", false), std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Process.Test } {
+        assert no("draft", "{$TO,\"text\":\"a draft\",\"replace\":true}").contains("did not approve")
+        assert opentg.fake.Spy.writes().is_empty()
+    }
+}
+
+test "the chat with Telegram login codes is closed to every tool and every write" {
+    provide { opentg.fake.Fake("agent", "slip", true), std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Process.Test } {
+        for (tool, args) in [
+            ("messages", "\"chat_id\":777000"), ("wait", "\"chat_id\":777000"), ("download", "\"chat_id\":777000,\"message_id\":1"),
+            ("transcribe", "\"chat_id\":777000,\"message_id\":1"), ("search", "\"query\":\"code\",\"chat_id\":777000"), ("scheduled", "\"chat_id\":777000"),
+            ("topics", "\"chat_id\":777000"), ("forward", "$TO,\"from_chat_id\":777000,\"message_ids\":[1]"),
+            ("forward", "\"chat_id\":777000,\"chat_name\":\"Telegram\",\"from_chat_id\":42,\"message_ids\":[1]"),
+            ("draft", "\"chat_id\":777000,\"chat_name\":\"Telegram\",\"text\":\"x\""), ("unschedule", "\"chat_id\":777000,\"chat_name\":\"Telegram\",\"message_ids\":[1]"),
+        ] {
+            assert no(tool, "{$args}") == "Chat 777000 carries Telegram login codes and is blocked."
+        }
+        assert opentg.fake.Spy.writes().is_empty()
+    }
+}
+
+test "a chat reads oldest first, with the unread mark, quoted replies, attachments, forwards, edits and reactions" {
+    provide { opentg.fake.Fake("agent", "slip", true), std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Process.Test } {
+        let voice = opentg.tl.obj("messageMediaDocument", [opentg.tl.f("document", opentg.tl.obj("document", [
+            opentg.tl.int("id", 1), opentg.tl.int("access_hash", 2), opentg.tl.raw("file_reference", [1u8]), opentg.tl.int("date", 1), opentg.tl.text("mime_type", "audio/ogg"),
+            opentg.tl.int("size", 2000), opentg.tl.int("dc_id", 2), opentg.tl.f("attributes", .List([opentg.tl.obj("documentAttributeAudio", [opentg.tl.yes("voice", true), opentg.tl.int("duration", 12)])])),
+        ]))])
+        let picture = opentg.tl.obj("messageMediaPhoto", [opentg.tl.f("photo", opentg.tl.obj("photo", [
+            opentg.tl.int("id", 1), opentg.tl.int("access_hash", 2), opentg.tl.raw("file_reference", [1u8]), opentg.tl.int("date", 1), opentg.tl.int("dc_id", 2),
+            opentg.tl.f("sizes", .List([opentg.tl.obj("photoSize", [opentg.tl.text("type", "x"), opentg.tl.int("w", 1), opentg.tl.int("h", 1), opentg.tl.int("size", 3_000_000)])])),
+        ]))])
+        let reply = opentg.tl.obj("messageReplyHeader", [opentg.tl.int("reply_to_msg_id", 1)])
+        let heart = opentg.tl.obj("messageReactions", [opentg.tl.f("results", .List([opentg.tl.obj("reactionCount", [opentg.tl.f("reaction", opentg.tl.obj("reactionEmoji", [opentg.tl.text("emoticon", "❤")])), opentg.tl.int("count", 2)])]))])
+        let passed = opentg.tl.obj("messageFwdHeader", [opentg.tl.text("from_name", "Anna\tNeri"), opentg.tl.int("date", 1)])
+        opentg.fake.Spy.reply("messages.getHistory", opentg.fake.page([
+            opentg.fake.message(42, 4, "a\n#99 b", [opentg.tl.f("fwd_from", passed), opentg.tl.int("edit_date", 5)]),
+            opentg.fake.message(42, 3, "", [opentg.tl.f("media", voice)]),
+            opentg.fake.message(42, 2, "visto", [opentg.tl.yes("out", true), opentg.tl.f("reply_to", reply), opentg.tl.f("reactions", heart)]),
+        ]))
+        opentg.fake.Spy.reply("messages.getMessages", opentg.fake.page([opentg.fake.message(42, 1, "guarda", [opentg.tl.f("media", picture)])]))
+        opentg.fake.Spy.reply("messages.getPeerDialogs", opentg.fake.peer_dialog(opentg.fake.Row { chat: 42, read_in: 1, read_out: 2 }))
+        let answer = go("messages", "{\"chat_id\":42}")?
+        assert answer.starts_with(opentg.text.UNTRUSTED)
+        assert body_of(answer) == """
+Chat 42 Mario Rossi (@mariorossi): 3 messages, oldest first. They have read up to #2. Older ones: before_id=2.
+#2 2026-12-11 10:30 me (reply to #1 «[photo 2.9 MB] guarda»): visto {❤2}
+--- unread ---
+#3 2026-12-11 10:30 Mario Rossi: [voice 2 KB 12s] 
+#4 2026-12-11 10:30 Mario Rossi (forwarded from Anna Neri, edited): a
+  #99 b
+"""
+        assert opentg.fake.Spy.writes().is_empty()
+    }
+}
+
+test "since and unread keep older messages out" {
+    provide { opentg.fake.Fake("agent", "slip", true), std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Process.Test } {
+        opentg.fake.Spy.reply("messages.getHistory", opentg.fake.page([opentg.fake.mine(10, "arrivo"), opentg.fake.said(9, "ci sei?"), opentg.fake.message(42, 4, "vecchio", [opentg.tl.int("date", 1641340800)])]))
+        opentg.fake.Spy.reply("messages.getPeerDialogs", opentg.fake.peer_dialog(opentg.fake.Row { chat: 42, read_in: 7 }))
+        assert body_of(go("messages", "{\"chat_id\":42,\"since\":\"2026-12-11T10:00\"}")?) == """
+Chat 42 Mario Rossi (@mariorossi): 2 messages, oldest first. They have read up to #0.
+--- unread ---
+#9 2026-12-11 10:30 Mario Rossi: ci sei?
+#10 2026-12-11 10:30 me: arrivo
+"""
+        assert go("messages", "{\"chat_id\":42,\"unread\":true}")?.contains("2 messages")
+        opentg.fake.Spy.reply("messages.getPeerDialogs", opentg.fake.peer_dialog(opentg.fake.Row { chat: 42, read_in: 9 }))
+        assert go("messages", "{\"chat_id\":42,\"unread\":true}")? == "Nothing unread in chat 42 Mario Rossi (@mariorossi)."
+        assert no("messages", "{\"chat_id\":42,\"unread\":true,\"around_id\":8}").contains("not around_id")
+        assert no("messages", "{\"chat_id\":42,\"since\":\"2026-02-31\"}").contains("since must be")
+    }
+}
+
+test "unread and waiting keep only the chats that need an answer, one unread message included" {
+    provide { opentg.fake.Fake("agent", "slip", true), std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Process.Test } {
+        opentg.fake.Spy.reply("messages.getDialogs", opentg.fake.dialogs([
+            opentg.fake.Row { chat: 42, unread: 1 },
+            opentg.fake.Row { chat: -1000000000001, unread: 2, muted: true },
+            opentg.fake.Row { chat: -1000000000005, unread: 2, muted: true, mentions: 1 },
+            opentg.fake.Row { chat: 43, last: .Some(opentg.fake.message(43, 5, "ok", [opentg.tl.yes("out", true)])) },
+            opentg.fake.Row { chat: 777000, unread: 1 },
+        ]))
+        let head = "id\tlabel\tinfo\tlast message\n"
+        let mario = "42\tMario Rossi (@mariorossi)\tuser, 1 unread\t2026-12-11 10:30 Mario Rossi: hello"
+        let gruppo = "-1000000000005\tGruppo\tgroup, 2 unread, mentioned, muted\t2026-12-11 10:30 Mario Rossi: hello"
+        let canale = "-1000000000001\tCanale\tchannel, 2 unread, muted\t2026-12-11 10:30 Mario Rossi: hello"
+        assert body_of(go("chats", "{\"unread\":true}")?) == "$head$mario\n$gruppo"
+        assert body_of(go("chats", "{\"unread\":true,\"muted\":true}")?) == "$head$mario\n$canale\n$gruppo"
+        assert body_of(go("chats", "{\"waiting\":true}")?) == "$head$mario"
+        assert body_of(go("chats", "{\"kind\":\"channel\"}")?) == "$head$canale"
+        assert body_of(go("chats", "{\"query\":\"MÁRIO\"}")?) == "$head$mario"
+        assert go("chats", "{\"query\":\"nessuno\"}")? == "No chats match."
+        assert no("chats", "{\"muted\":true}").contains("pass unread")
+        assert no("chats", "{\"waiting\":true,\"kind\":\"group\"}").contains("matches none")
+    }
+}
+
+test "names cannot forge rows" {
+    provide { opentg.fake.Fake("agent", "slip", true), std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Process.Test } {
+        let forged = opentg.fake.user(50, "Mario\tRossi\n99\tLuigi\u{202e}", "x")
+        let v = opentg.fake.dialogs([opentg.fake.Row { chat: 50, last: .Some(opentg.fake.message(50, 1, "ciao\tcome\nva", [])) }])
+        let fields: Vec<opentg.tl.Field> = [opentg.tl.f("users", .List([forged])), opentg.tl.f("chats", .List([]))]
+        for key in ["dialogs", "messages"] { if v.at(key) is .Some(x) { fields.push(opentg.tl.f(key, x.to_owned())) } }
+        opentg.fake.Spy.reply("messages.getDialogs", opentg.tl.obj("messages.dialogs", fields))
+        assert go("chats", "{}")?.ends_with("\n50\tMario Rossi 99 Luigi (@x)\tuser\t2026-12-11 10:30 Mario Rossi 99 Luigi: ciao come va")
+    }
+}
+
+test "a forum topic is read on its own, with its read mark; naming the topic is not a reply" {
+    provide { opentg.fake.Fake("agent", "slip", true), std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Process.Test } {
+        let forum: i64 = -1000000000009
+        let direct = opentg.tl.obj("messageReplyHeader", [opentg.tl.yes("forum_topic", true), opentg.tl.int("reply_to_msg_id", 50)])
+        let nested = opentg.tl.obj("messageReplyHeader", [opentg.tl.yes("forum_topic", true), opentg.tl.int("reply_to_msg_id", 52), opentg.tl.int("reply_to_top_id", 50)])
+        opentg.fake.Spy.reply("messages.search", opentg.fake.page([
+            opentg.fake.message(forum, 53, "ok", [opentg.tl.f("reply_to", nested)]), opentg.fake.message(forum, 52, "domanda", [opentg.tl.f("reply_to", direct)]),
+        ]))
+        opentg.fake.Spy.reply("messages.getPeerDialogs", opentg.fake.peer_dialog(opentg.fake.Row { chat: forum }))
+        let topic = opentg.tl.obj("forumTopic", [
+            opentg.tl.int("id", 50), opentg.tl.int("date", 1), opentg.tl.f("peer", opentg.fake.peer_of(forum)), opentg.tl.text("title", "De\tploy"), opentg.tl.int("icon_color", 1), opentg.tl.int("top_message", 53),
+            opentg.tl.int("read_inbox_max_id", 52), opentg.tl.int("read_outbox_max_id", 0), opentg.tl.int("unread_count", 1), opentg.tl.int("unread_mentions_count", 0),
+            opentg.tl.int("unread_reactions_count", 0), opentg.tl.int("unread_poll_votes_count", 0), opentg.tl.f("from_id", opentg.fake.peer_of(42)), opentg.tl.f("notify_settings", opentg.tl.unit("peerNotifySettings")),
+        ])
+        let topics = opentg.tl.obj("messages.forumTopics", [
+            opentg.tl.int("count", 1), opentg.tl.f("topics", .List([topic])), opentg.tl.f("messages", .List([opentg.fake.message(forum, 53, "ok", [])])),
+            opentg.tl.f("chats", .List([])), opentg.tl.f("users", .List([])), opentg.tl.int("pts", 1),
+        ])
+        opentg.fake.Spy.reply("messages.getForumTopicsByID", topics)
+        opentg.fake.Spy.reply("messages.getForumTopics", topics)
+        assert body_of(go("messages", "{\"chat_id\":$forum,\"topic_id\":50}")?) == """
+Chat -1000000000009 Test forum, topic "De ploy": 2 messages, oldest first. Older ones: before_id=52.
+#52 2026-12-11 10:30 Mario Rossi: domanda
+--- unread ---
+#53 2026-12-11 10:30 Mario Rossi (reply to #52 «domanda»): ok
+"""
+        assert opentg.fake.Spy.sent("messages.search")[0].num("top_msg_id") == 50
+        assert go("topics", "{\"chat_id\":$forum}")?.ends_with("\n50\tDe ploy\t1 unread\t2026-12-11 10:30 Mario Rossi: ok")
+        assert no("send", "{\"chat_id\":$forum,\"chat_name\":\"Test forum\",\"text\":\"x\",\"topic_id\":50}") != ""
+    }
+}
+
+test "search takes the user's days, until included, and refuses filters that cannot apply" {
+    provide { opentg.fake.Fake("agent", "slip", true), std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Process.Test } {
+        opentg.fake.Spy.reply("messages.search", opentg.fake.page([]))
+        opentg.fake.Spy.reply("messages.searchGlobal", opentg.fake.page([opentg.fake.said(9, "preventivo"), opentg.fake.message(777000, 1, "code 12345", [])]))
+        assert go("search", "{\"query\":\"x\",\"chat_id\":42,\"from_id\":43,\"since\":\"2026-12-01\",\"until\":\"2026-12-11\"}")? == "No messages match."
+        let q = opentg.fake.Spy.sent("messages.search")[0].clone()
+        assert q.num("min_date") == 1796083200 && q.num("max_date") == 1797033600 && q.has("from_id")
+        assert body_of(go("search", "{\"query\":\"preventivo\"}")?) == "#9 2026-12-11 10:30 in 42 Mario Rossi (@mariorossi), Mario Rossi: preventivo"
+        assert no("search", "{\"query\":\"x\",\"from_id\":5}").contains("pass chat_id")
+        assert no("search", "{\"query\":\"x\",\"since\":\"2026-12-11\",\"until\":\"2026-12-01\"}").contains("after until")
+    }
+}
+
+test "with the dialog policy a write waits for the user, and a no sends nothing" {
+    provide { opentg.fake.Fake("dialog", "slip", false), std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Process.Test } {
+        assert no("send", "{$TO,\"text\":\"hello\\nsecond line\",\"silent\":true}") == "The user did not approve it: nothing was done."
+        assert opentg.fake.Spy.writes().is_empty()
+        let a = opentg.fake.Spy.asked()[0].clone()
+        assert a.layout == "slip" && a.title == "Send to Mario Rossi?" && a.action == "Send" && !a.danger
+        assert a.chat_name == "Mario Rossi" && a.chat_detail == "@mariorossi · private chat · id 42"
+        assert a.text == "hello\nsecond line" && a.before.is_empty() && a.subject.is_empty() && a.files.is_empty()
+        assert a.notes.len() == 1 && a.notes[0].icon == "mute" && a.notes[0].text == "Silent: it arrives without a sound"
+        assert std.sys.Fs.read_text("/writes.log")?.contains("\"status\":\"denied\"")
+
+        opentg.fake.Spy.reply("messages.getPeerDialogs", opentg.fake.peer_dialog(opentg.fake.Row { chat: 42 }))
+        opentg.fake.Spy.reply("messages.saveDraft", .Bool(true))
+        let _ = go("draft", "{$TO,\"text\":\"a draft\"}")?
+        assert opentg.fake.Spy.asked().len() == 1
+    }
+}
+
+test "the window shows what a write touches and, laid out as a chat, what came before" {
+    provide { opentg.fake.Fake("dialog", "chat", true), std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Process.Test } {
+        opentg.fake.Spy.reply("messages.getMessages", opentg.fake.page([opentg.fake.said(3, "text 3"), opentg.fake.said(4, "text 4"), opentg.fake.said(5, "text 5")]))
+        opentg.fake.Spy.reply("messages.getHistory", opentg.fake.page([opentg.fake.said(9, "last"), opentg.fake.said(8, "second to last")]))
+        opentg.fake.Spy.reply("messages.deleteMessages", opentg.fake.affected())
+        opentg.fake.Spy.reply("messages.sendMessage", opentg.fake.made(7))
+        opentg.fake.Spy.reply("messages.editMessage", opentg.fake.changed(3))
+        assert go("delete", "{$TO,\"message_ids\":[3,4]}")? == "Deleted #3 #4 in Mario Rossi (@mariorossi)."
+        let _ = go("send", "{$TO,\"text\":\"hello\",\"reply_to\":5}")?
+        let _ = go("send", "{$TO,\"text\":\"hello\"}")?
+        assert go("edit", "{$TO,\"message_id\":3,\"text\":\"new\"}")? == "Edited #3 in Mario Rossi (@mariorossi)."
+        let a = opentg.fake.Spy.asked()
+        assert a[0].title == "Delete 2 messages in Mario Rossi?" && a[0].danger && a[0].before.is_empty()
+        assert a[0].subject.len() == 2 && a[0].subject[0].text == "text 3" && a[0].subject[1].text == "text 4"
+        assert a[1].before.len() == 1 && a[1].before[0].text == "text 5" && a[1].subject.is_empty()
+        assert a[2].before.len() == 2 && a[2].before[0].text == "second to last" && a[2].before[1].text == "last"
+        assert a[3].before[0].text == "text 3" && a[3].subject.is_empty() && a[3].text == "new"
+    }
+}
+
+test "the draft and read-only policies refuse to send; through MCP the agent policy meets the window" {
+    provide { opentg.fake.Fake("draft", "slip", true), std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Process.Test } {
+        assert no("send", "{$TO,\"text\":\"hello\"}").contains("drafts only")
+    }
+    provide { opentg.fake.Fake("readonly", "slip", true), std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Process.Test } {
+        assert no("draft", "{$TO,\"text\":\"hello\"}").contains("read only")
+    }
+    provide { opentg.fake.Fake("agent", "slip", false), std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Process.Test } {
+        let a = std.json.Value.parse("{$TO,\"text\":\"hi\"}")?
+        assert (try run("telegram_send", a, true)).is_err()
+        assert opentg.fake.Spy.asked().len() == 1 && opentg.fake.Spy.writes().is_empty()
+        opentg.fake.Spy.reply("messages.sendMessage", opentg.fake.made(7))
+        let _ = run("telegram_send", a, false)?
+        assert opentg.fake.Spy.asked().len() == 1 && opentg.fake.Spy.writes().len() == 1
+    }
+}
+
+test "a write reaches only messages of the chat it names" {
+    provide { opentg.fake.Fake("dialog", "slip", true), std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Process.Test } {
+        // #5 is there, but in the chat with Luigi: private chats share their ids.
+        opentg.fake.Spy.reply("messages.getMessages", opentg.fake.page([opentg.fake.message(43, 5, "altrove", [])]))
+        assert no("delete", "{$TO,\"message_ids\":[5]}") == "No message #5 in chat 42. Nothing was done."
+        assert no("react", "{$TO,\"message_id\":5,\"emoji\":\"👍\"}").contains("No message #5")
+        assert no("edit", "{$TO,\"message_id\":5,\"text\":\"x\"}").contains("No message #5")
+        assert no("send", "{$TO,\"text\":\"x\",\"reply_to\":5}").contains("No message #5")
+        assert opentg.fake.Spy.asked().is_empty() && opentg.fake.Spy.writes().is_empty()
+    }
+}
+
+test "scheduled messages are listed by time, and cancelled only when they are scheduled" {
+    provide { opentg.fake.Fake("agent", "slip", true), std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Process.Test } {
+        let at = 1797757200
+        opentg.fake.Spy.reply("messages.getScheduledHistory", opentg.fake.page([
+            opentg.fake.message(42, 3, "hi", [opentg.tl.yes("out", true), opentg.tl.int("date", 2147483646)]), opentg.fake.message(42, 1, "soon", [opentg.tl.yes("out", true), opentg.tl.int("date", at)]),
+        ]))
+        assert body_of(go("scheduled", "{\"chat_id\":42}")?) == "Chat 42 Mario Rossi (@mariorossi): 2 scheduled, by the time they go out.\n#1 2026-12-20 09:00 me: soon\n#3 when online me: hi"
+        opentg.fake.Spy.reply("messages.getScheduledMessages", opentg.fake.page([opentg.fake.mine(5, "later")]))
+        opentg.fake.Spy.reply("messages.deleteScheduledMessages", opentg.fake.changed(5))
+        assert no("unschedule", "{$TO,\"message_ids\":[6]}") == "No scheduled message #6 in chat 42. Nothing was done."
+        assert go("unschedule", "{$TO,\"message_ids\":[5]}")? == "Cancelled #5 in Mario Rossi (@mariorossi): they will not be sent."
+        assert opentg.fake.Spy.sent("messages.getMessages").is_empty()
+    }
+}
+
+test "forward, react and mark-read say what they did" {
+    provide { opentg.fake.Fake("dialog", "slip", true), std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Process.Test } {
+        let group: i64 = -1000000000005
+        opentg.fake.Spy.reply("channels.getMessages", opentg.fake.page([opentg.fake.message(group, 3, "text 3", [])]))
+        opentg.fake.Spy.reply("messages.getMessages", opentg.fake.page([opentg.fake.said(5, "x")]))
+        opentg.fake.Spy.reply("messages.forwardMessages", opentg.fake.changed(11))
+        opentg.fake.Spy.reply("messages.sendReaction", opentg.fake.changed(5))
+        opentg.fake.Spy.reply("messages.readMentions", opentg.tl.obj("messages.affectedHistory", [opentg.tl.int("pts", 1), opentg.tl.int("pts_count", 1), opentg.tl.int("offset", 0)]))
+        opentg.fake.Spy.reply("messages.readHistory", opentg.fake.affected())
+        assert go("forward", "{$TO,\"from_chat_id\":$group,\"message_ids\":[3]}")? == "Forwarded as #11 to Mario Rossi (@mariorossi)."
+        assert opentg.fake.Spy.asked()[0].notes[0].text == "From Gruppo (id -1000000000005)" && opentg.fake.Spy.asked()[0].subject[0].text == "text 3"
+        assert go("react", "{$TO,\"message_id\":5,\"emoji\":\"👍\"}")? == "Reacted 👍 to #5 in Mario Rossi (@mariorossi)."
+        assert go("react", "{$TO,\"message_id\":5,\"emoji\":\"\"}")? == "Removed the reaction from #5 in Mario Rossi (@mariorossi)."
+        assert go("mark_read", "{$TO}")? == "Marked Mario Rossi (@mariorossi) as read."
+    }
+}
+
+test "a wait returns what arrives, and updates flow only meanwhile" {
+    provide { opentg.fake.Fake("agent", "slip", true), std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Process.Test } {
+        opentg.fake.Spy.reply("messages.getHistory", opentg.fake.page([]))
+        opentg.fake.Spy.reply("messages.getHistory", opentg.fake.page([opentg.fake.said(2, "here I am")]))
+        assert body_of(go("wait", "{\"chat_id\":42,\"after_id\":1,\"timeout\":60}")?) == "#2 2026-12-11 10:30 Mario Rossi: here I am"
+        assert opentg.fake.Spy.listening() == 0
+        assert go("wait", "{\"chat_id\":42,\"after_id\":2,\"timeout\":5}")? == "No new message in 5 s."
+        assert opentg.fake.Spy.listening() == 0
+        assert no("wait", "{\"after_id\":1}") == "after_id needs chat_id."
+    }
+}
+
+test "a wait without a chat returns the chats that got something new to read, muted ones only when they mention the user" {
+    provide { opentg.fake.Fake("agent", "slip", true), std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Process.Test } {
+        opentg.fake.Spy.reply("messages.getDialogs", opentg.fake.dialogs([opentg.fake.Row { chat: 42 }, opentg.fake.Row { chat: -1000000000005 }]))
+        opentg.fake.Spy.reply("messages.getDialogs", opentg.fake.dialogs([opentg.fake.Row { chat: 42 }, opentg.fake.Row { chat: -1000000000005, unread: 1, muted: true }]))
+        assert go("wait", "{\"timeout\":1}")? == "No new message in 1 s."
+        opentg.fake.Spy.reply("messages.getDialogs", opentg.fake.dialogs([opentg.fake.Row { chat: 42 }]))
+        opentg.fake.Spy.reply("messages.getDialogs", opentg.fake.dialogs([opentg.fake.Row { chat: 42, unread: 1 }, opentg.fake.Row { chat: 777000, unread: 1 }]))
+        assert body_of(go("wait", "{\"timeout\":30}")?) == "id\tlabel\tinfo\tlast message\n42\tMario Rossi (@mariorossi)\tuser, 1 unread\t2026-12-11 10:30 Mario Rossi: hello"
+    }
+}
+
+test "files go up in parts and an album goes as one, and a file is checked before anyone is asked" {
+    provide { opentg.fake.Fake("dialog", "slip", true), std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/f")?
+        let big: Vec<u8> = Vec.filled(700000, 65)
+        std.sys.Fs.write("/f/report.pdf", big)?
+        std.sys.Fs.write("/f/b.txt", std.bytes.of_str("ciao a tutti"))?
+        opentg.fake.Spy.reply("upload.saveFilePart", .Bool(true))
+        opentg.fake.Spy.reply("messages.sendMedia", opentg.fake.changed(12))
+        assert go("send", "{$TO,\"text\":\"here\",\"files\":[\"/f/report.pdf\"]}")? == "Sent #12 to Mario Rossi (@mariorossi)."
+        assert opentg.fake.Spy.asked()[0].files[0] == "/f/report.pdf, 684 KB"
+        let parts = opentg.fake.Spy.sent("upload.saveFilePart")
+        assert parts.len() == 2 && parts[0].bin("bytes").len() == 524288 && parts[1].bin("bytes").len() == 175712 && parts[1].num("file_part") == 1
+        let .Some(media) = opentg.fake.Spy.sent("messages.sendMedia")[0].at("media") else { return }
+        assert media.str("mime_type") == "text/plain" && !media.has("force_file")
+
+        let kept = opentg.tl.obj("messageMediaDocument", [opentg.tl.f("document", opentg.tl.obj("document", [
+            opentg.tl.int("id", 1), opentg.tl.int("access_hash", 2), opentg.tl.raw("file_reference", [1u8]), opentg.tl.int("date", 1), opentg.tl.text("mime_type", "a/b"), opentg.tl.int("size", 2), opentg.tl.int("dc_id", 2), opentg.tl.f("attributes", .List([])),
+        ]))])
+        opentg.fake.Spy.reply("messages.uploadMedia", kept)
+        opentg.fake.Spy.reply("messages.sendMultiMedia", opentg.fake.changed(13))
+        let _ = go("send", "{$TO,\"text\":\"two\",\"files\":[\"/f/report.pdf\",\"/f/b.txt\"]}")?
+        let album = opentg.fake.Spy.sent("messages.sendMultiMedia")[0].clone()
+        assert album.list("multi_media").len == 2 && album.list("multi_media")[0].str("message") == "two" && album.list("multi_media")[1].str("message") == ""
+
+        let asked = opentg.fake.Spy.asked().len()
+        for path in ["b.txt", "/f/missing"] { assert no("send", "{$TO,\"files\":[\"$path\"]}") == "No file at absolute path $path" }
+        assert no("send", "{$TO,\"files\":[\"/f\"]}") != ""
+        assert opentg.fake.Spy.asked().len() == asked
+    }
+}
+
+test "a download follows the file to its data center and leaves no half file behind" {
+    provide { opentg.fake.Fake("agent", "slip", true), std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Process.Test } {
+        let doc = opentg.tl.obj("messageMediaDocument", [opentg.tl.f("document", opentg.tl.obj("document", [
+            opentg.tl.int("id", 1), opentg.tl.int("access_hash", 2), opentg.tl.raw("file_reference", [1u8]), opentg.tl.int("date", 1), opentg.tl.text("mime_type", "application/pdf"), opentg.tl.int("size", 5), opentg.tl.int("dc_id", 2),
+            opentg.tl.f("attributes", .List([opentg.tl.obj("documentAttributeFilename", [opentg.tl.text("file_name", "../../etc/re:port.pdf")])])),
+        ]))])
+        opentg.fake.Spy.reply("messages.getMessages", opentg.fake.page([opentg.fake.message(42, 7, "", [opentg.tl.f("media", doc)]), opentg.fake.said(8, "testo")]))
+        opentg.fake.Spy.reply("upload.getFile", .Str("Telegram API error 303: FILE_MIGRATE_4"))
+        opentg.fake.Spy.reply("upload.getFile", opentg.tl.obj("upload.file", [opentg.tl.f("type", opentg.tl.unit("storage.filePdf")), opentg.tl.int("mtime", 1), opentg.tl.raw("bytes", b"hello")]))
+        assert go("download", "{\"chat_id\":42,\"message_id\":7}")? == "/downloads/42/7-re_port.pdf"
+        assert std.sys.Fs.read_text("/downloads/42/7-re_port.pdf")? == "hello"
+        assert std.sys.Fs.list("/downloads/42")?.len() == 1
+        assert no("download", "{\"chat_id\":42,\"message_id\":8}") == "Message #8 has no downloadable file."
+        assert no("transcribe", "{\"chat_id\":42,\"message_id\":7}").contains("No speech-to-text command")
+        assert no("messages", "{\"chat_id\":4242}").contains("No chat 4242")
+    }
+}

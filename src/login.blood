@@ -1,0 +1,178 @@
+// Logging in: by QR code, or by phone number and code; then the two-step password when there is one.
+namespace opentg.login
+
+pub struct Login { session: str, name: str }
+
+priv fn failed(message: str) -> opentg.Failed { opentg.requests.failed(message) }
+
+const PRODUCTION: i64 = 2
+const SECOND: u64 = 1_000_000_000
+
+/// OPENTG_TEST_DC logs in on Telegram's test servers, whose accounts are apart from the real ones.
+priv fn first() -> opentg.mt.Server needs { std.sys.Env } {
+    let testing = std.sys.Env.var("OPENTG_TEST_DC") is .Some(_)
+    let dc = if std.sys.Env.var("OPENTG_TEST_DC") is .Some(n) { (try std.num.parse_i64(n)).ok() ?? PRODUCTION } else { PRODUCTION }
+    opentg.tg.address(dc, testing)
+}
+
+pub fn login(phone: bool, api_id: i64, api_hash: str) -> Login needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio, std.sys.Tty } fails { opentg.Failed } {
+    let settings = opentg.tg.Settings { me: "", writes: "readonly", window: "slip", transcribe: "", downloads: "", log: "", burst: 0 }
+    let h = opentg.tg.Handle.new(api_id, opentg.mt.Conn.new(first(), []), settings, opentg.approval.installed())
+    let done = try enter(h, phone, api_id, api_hash)
+    let (server, key) = h.home()
+    h.close()
+    match move done {
+        .Err(e) => fail e
+        .Ok(me) => {
+            let .Some(p) = opentg.tg.parse_peer(me) else { fail failed("Telegram did not say who logged in: try again.") }
+            Login { session: opentg.session.write(opentg.session.Session { server, user: p.id, bot: false, key }), name: p.name.clone() }
+        }
+    }
+}
+
+priv fn enter(h: opentg.tg.Handle, phone: bool, api_id: i64, api_hash: str) -> opentg.tl.Value needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio, std.sys.Tty } fails { opentg.Failed } {
+    h.move_to(first().dc)?
+    let entered = if phone { by_phone(h, api_id, api_hash)? } else { by_code(h, api_id, api_hash)? }
+    if !entered { password(h)? }
+    let me = h.invoke(0, opentg.tl.obj("users.getUsers", [opentg.tl.f("id", .List([opentg.tl.unit("inputUserSelf")]))]))?
+    for u in me.items() { return u.clone() }
+    fail failed("Telegram did not say who logged in: try again.")
+}
+
+/// The data center an error such as `PHONE_MIGRATE_4` names.
+priv fn migrates(message: str) -> Option<i64> {
+    let .Some(at) = (try message.find("_MIGRATE_")).ok() else { return .None }
+    (try std.num.parse_i64(message[at + 9..])).ok()
+}
+
+/// False when the two-step password is still to be given.
+priv fn by_phone(h: opentg.tg.Handle, api_id: i64, api_hash: str) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio, std.sys.Tty } fails { opentg.Failed } {
+    let typed = opentg.term.ask("Phone number with country code, like +39 333 1234567:", false)?
+    let number = ""
+    for i in 0..typed.len() { if typed.byte(i) >= '0' && typed.byte(i) <= '9' { number.push(typed[i..i + 1]) } }
+    let request = opentg.tl.obj("auth.sendCode", [
+        opentg.tl.text("phone_number", number), opentg.tl.int("api_id", api_id), opentg.tl.text("api_hash", api_hash), opentg.tl.f("settings", opentg.tl.unit("codeSettings")),
+    ])
+    let sent = match try h.invoke(0, request) {
+        .Ok(v) => v.clone()
+        .Err(e) => {
+            // The account lives in another data center: the login goes there.
+            let .Some(dc) = migrates(e.message) else { fail failed(e.message) }
+            h.move_to(dc)?
+            h.invoke(0, request)?
+        }
+    }
+    if sent.is("auth.sentCodeSuccess") { return true }
+    if !sent.is("auth.sentCode") { fail failed("Telegram wants something else before it sends a code to this number: log in once with an official app first.") }
+    let way = match sent.at("type") { .Some(t) => t.name(), .None => "" }
+    if way == "auth.sentCodeTypeSetUpEmailRequired" { fail failed("Telegram wants an email address for this login first: set one up in an official app.") }
+    let kind: str = if way == "auth.sentCodeTypeApp" { "your Telegram app" } else if way.starts_with("auth.sentCodeTypeEmail") { "email" } else if way.contains("Call") { "a call" } else { "SMS" }
+    say("The confirmation code has been sent via $kind.\n")
+    loop {
+        let code = opentg.term.ask("Code Telegram just sent you:", true)?
+        // Also what the end of the input reads as: asking again would never end.
+        if code.is_empty() { fail failed("No code given: run it again when you have it.") }
+        match try h.invoke(0, opentg.tl.obj("auth.signIn", [
+            opentg.tl.text("phone_number", number), opentg.tl.text("phone_code_hash", sent.str("phone_code_hash")), opentg.tl.text("phone_code", code),
+        ])) {
+            .Ok(v) => {
+                if v.is("auth.authorizationSignUpRequired") { fail failed("No Telegram account has this number.") }
+                return true
+            }
+            .Err(e) => {
+                if e.message.contains("SESSION_PASSWORD_NEEDED") { return false }
+                if !e.message.contains("PHONE_CODE_") || e.message.contains("PHONE_CODE_EXPIRED") { fail failed(e.message) }
+                say("Wrong code, try again.\n")
+            }
+        }
+    }
+}
+
+priv fn say(text: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out(text) }
+
+/// False when the two-step password is still to be given.
+priv fn by_code(h: opentg.tg.Handle, api_id: i64, api_hash: str) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { opentg.Failed } {
+    let request = opentg.tl.obj("auth.exportLoginToken", [opentg.tl.int("api_id", api_id), opentg.tl.text("api_hash", api_hash), opentg.tl.f("except_ids", .List([]))])
+    h.count_updates()
+    loop {
+        let token = match try h.invoke(0, request) {
+            .Ok(v) => v.clone()
+            .Err(e) => { if e.message.contains("SESSION_PASSWORD_NEEDED") { return false }; fail failed(e.message) }
+        }
+        if token.is("auth.loginTokenSuccess") { return true }
+        if token.is("auth.loginTokenMigrateTo") {
+            h.move_to(token.num("dc_id"))?
+            match try h.invoke(0, opentg.tl.obj("auth.importLoginToken", [opentg.tl.raw("token", token.bin("token"))])) {
+                .Ok(v) => { if v.is("auth.loginTokenSuccess") { return true } }
+                .Err(e) => {
+                    if e.message.contains("SESSION_PASSWORD_NEEDED") { return false }
+                    if !e.message.contains("AUTH_TOKEN_EXPIRED") { fail failed(e.message) }
+                }
+            }
+            continue
+        }
+        let bytes = std.enc.base64_str(token.bin("token"), .UrlNoPad)
+        // Clears the screen: an expired code must not stay above the new one.
+        say("\u{1b}[2J\u{1b}[3J\u{1b}[HIn Telegram on your phone: Settings, Devices, Link Desktop Device. Then scan:\n\n${opentg.qr.render("tg://login?token=$bytes")}\n")
+        // Telegram says when the code is scanned; the code lasts about half a minute.
+        let mark = h.scans()
+        let left = token.num("expires") - opentg.chat.now()
+        let until = std.sys.Clock.now() + std.num.clamp(left, 1, 60).to_u64() * SECOND
+        while h.scans() == mark && std.sys.Clock.now() < until { h.pause(SECOND / 4) }
+    }
+}
+
+priv fn password(h: opentg.tg.Handle) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio, std.sys.Tty } fails { opentg.Failed } {
+    loop {
+        let typed = opentg.term.ask("Two-step verification password:", true)?
+        if typed.is_empty() { fail failed("No password given: run it again to log in.") }
+        let p = h.invoke(0, opentg.tl.unit("account.getPassword"))?
+        let secret = try { std.sys.Random.bytes(256)? } catch { std.os.Errno { .. } => fail failed("The system gives no random numbers.") }
+        match try h.invoke(0, opentg.tl.obj("auth.checkPassword", [opentg.tl.f("password", proof(p, typed, secret)?)])) {
+            .Ok(_) => { return }
+            .Err(e) => {
+                if !e.message.contains("PASSWORD_HASH_INVALID") { fail failed(e.message) }
+                say("Wrong password, try again.\n")
+            }
+        }
+    }
+}
+
+/// Proves the password without sending it (SRP). `secret` is 256 random bytes.
+pub fn proof(p: opentg.tl.Value, typed: str, secret: [u8]) -> opentg.tl.Value fails { opentg.Failed } {
+    let algo = opentg.tl.Value.Null
+    if p.at("current_algo") is .Some(a) { algo = a.to_owned() }
+    let prime = algo.bin("p")
+    if !algo.is("passwordKdfAlgoSHA256SHA256PBKDF2HMACSHA512iter100000SHA256ModPow") || !opentg.mt.known_group(prime, algo.num("g")) {
+        fail failed("Telegram asks for the password in a way opentg does not know.")
+    }
+    let (salt1, salt2, their) = (algo.bin("salt1"), algo.bin("salt2"), opentg.big.to_bytes(opentg.big.from_bytes(p.bin("srp_B"))))
+    let n = opentg.big.from_bytes(prime)
+    let m = opentg.big.Mod.new(n)
+    let gb = opentg.big.from_bytes(their)
+    if !opentg.mt.sound(gb, n) { fail failed("Telegram's half of the password check is not safe.") }
+    let g: [u64; 32] = [0; 32]
+    g[0] = algo.num("g").to_u64()
+    let g_bytes = opentg.big.to_bytes(g)
+
+    let ga = opentg.big.to_bytes(m.pow(g, secret))
+    let k = opentg.big.from_bytes(opentg.crypto.sha256(opentg.crypto.cat([prime, g_bytes])))
+    let u = opentg.crypto.sha256(opentg.crypto.cat([ga, their]))
+    let x = stretch(typed, salt1, salt2)?
+    let kv = m.mul(k, m.pow(g, x))
+    // gb - k * v, mod n.
+    let t = if opentg.big.less(gb, kv) { opentg.big.sub(n, opentg.big.sub(kv, gb)) } else { opentg.big.sub(gb, kv) }
+    let shared = opentg.crypto.sha256(opentg.big.to_bytes(m.pow(t, opentg.big.mul_add(secret, u, x))))
+    let m1 = opentg.crypto.sha256(opentg.crypto.cat([
+        opentg.crypto.xor(opentg.crypto.sha256(prime), opentg.crypto.sha256(g_bytes)), opentg.crypto.sha256(salt1), opentg.crypto.sha256(salt2), ga, their, shared,
+    ]))
+    opentg.tl.obj("inputCheckPasswordSRP", [opentg.tl.int("srp_id", p.num("srp_id")), opentg.tl.raw("A", ga), opentg.tl.raw("M1", m1)])
+}
+
+priv fn stretch(typed: str, salt1: [u8], salt2: [u8]) -> Vec<u8> fails { opentg.Failed } {
+    let once = salted(salted(std.bytes.of_str(typed), salt1), salt2)
+    let slow = try { std.crypto.pbkdf2_hmac_sha512(once, salt1, 100000, 64)? } catch { _ => fail failed("The password could not be checked.") }
+    salted(slow, salt2)
+}
+
+priv fn salted(d: [u8], salt: [u8]) -> Vec<u8> { opentg.crypto.sha256(opentg.crypto.cat([salt, d, salt])) }

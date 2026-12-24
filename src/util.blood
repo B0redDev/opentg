@@ -1,0 +1,96 @@
+namespace opentg.util
+
+/// Runs `program` to its end. `input` goes on its stdin through a real pipe, which `op` insists on.
+pub fn run(program: str, args: Vec<str>, input: Option<str>) -> std.sys.Output needs { std.sys.Process } fails { opentg.Failed } {
+    let cmd = std.sys.command(program)
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    try {
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: if input.is_some() { .Pipe } else { .Null },
+            stdout: .Capture,
+            stderr: .Capture,
+            own_group: false,
+            reset_sigpipe: true,
+        })?
+        if input is .Some(text) {
+            let _ = try child.write_all(text)
+            child.close_stdin()
+        }
+        child.close()?
+    } catch {
+        e => fail opentg.Failed.io(e),
+    }
+}
+
+/// Starts `program arg` and leaves it: the shell is gone at once, so nothing is left to reap or to kill.
+pub fn detached(program: str, arg: str) needs { std.sys.Process } {
+    let _ = try run("sh", ["-c", "\"$$0\" \"$$1\" </dev/null >/dev/null 2>&1 &", program.clone(), arg.clone()], .None)
+}
+
+/// Whether `fd` has something to read within `ns` nanoseconds; the end of a stream counts.
+pub fn readable(fd: std.os.Fd, ns: u64) -> bool needs { std.sys.Poll } fails { std.sys.IoError } {
+    let p = std.sys.Poll.open()?
+    defer close_poller(mut p)
+    std.sys.Poll.register_fd(mut p, fd.borrow(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = []
+    std.sys.Poll.wait(mut p, mut events, .Some(ns))? > 0
+}
+
+pub fn close_poller(mut p: std.sys.Poller) needs { std.sys.Poll } {
+    let _ = try std.sys.Poll.close(mut p)
+}
+
+pub fn hex(bytes: [u8]) -> str {
+    let digits: str = "0123456789abcdef"
+    let out = ""
+    for b in bytes {
+        let hi = (b >> 4).to_u64()
+        let lo = (b & 15).to_u64()
+        out.push(digits[hi..hi + 1])
+        out.push(digits[lo..lo + 1])
+    }
+    out
+}
+
+pub fn str_of(v: std.json.Value, key: str) -> Option<str> {
+    if v.get_view(key) is .Some(found) && found.as_str_view() is .Some(s) { .Some(s.to_owned()) } else { .None }
+}
+
+/// The object `obj` with `key` set to `value`: where it stood, or last.
+pub fn with_member(obj: std.json.Value, key: str, value: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    let set = false
+    if obj is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys.get(i) == key {
+                out.push(key, value)
+                set = true
+            } else {
+                out.push(keys.get(i), values.get(i))
+            }
+        }
+    }
+    if !set { out.push(key, value) }
+    out.finish()
+}
+
+pub fn list(move items: Vec<std.json.Value>) -> std.json.Value {
+    .List { items: items.items }
+}
+
+pub fn strings(items: [str]) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for s in items {
+        out.push(.Str(s.clone()))
+    }
+    list(move out)
+}
+
+/// As `JSON.stringify(v, null, 2)` writes it, with the newline every file of opentg ends with.
+pub fn pretty(v: std.json.Value) -> str {
+    let out = std.json.format_pretty(v.encode()) ?? v.encode()
+    out.push("\n")
+    out
+}

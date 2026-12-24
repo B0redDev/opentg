@@ -1,0 +1,75 @@
+namespace opentg.args
+
+fn tool(name: str) -> opentg.tools.Tool {
+    let tools = opentg.tools.all()
+    let at: u64 = tools.find_index { t => t.name == name } ?? 0
+    assert tools[at].name == name
+    tools[at].clone()
+}
+
+fn parsed(name: str, argv: [str]) -> str {
+    match try parse(tool(name), argv) {
+        .Ok(v) => v.encode(),
+        .Err(e) => "refused: ${e.message}",
+    }
+}
+
+test "flags become the arguments of the tool, typed as its schema says" {
+    assert parsed("telegram_send", ["--chat-id", "-1001234", "--chat-name", "Test group", "--files", "/a.pdf", "--files", "/b.pdf", "--silent"])
+        == "{\"chat_id\":-1001234,\"chat_name\":\"Test group\",\"files\":[\"/a.pdf\",\"/b.pdf\"],\"silent\":true}"
+    assert parsed("telegram_delete", ["--message-ids", "7", "--message-ids", "8"]) == "{\"message_ids\":[7,8]}"
+}
+
+test "a text that starts with a dash or is `-` stays a value" {
+    assert parsed("telegram_send", ["--text", "-"]) == "{\"text\":\"-\"}"
+    assert parsed("telegram_send", ["--text=- primo punto"]) == "{\"text\":\"- primo punto\"}"
+}
+
+test "a flag the tool does not have is an error, not a silent drop" {
+    assert parsed("telegram_chats", ["--unred"]) == "refused: Unknown option '--unred'"
+}
+
+test "help shows how to call the command and what each flag needs" {
+    assert help("scheduled", tool("telegram_scheduled")).contains("Usage: opentg scheduled --chat-id <integer> [flags]")
+    let send = help("send", tool("telegram_send"))
+    assert send.contains("--chat-id <integer>  required; Chat id")
+    assert send.contains("--files <string>  repeatable;")
+}
+
+test "an integer flag takes whole numbers only, and says which flag when it gets anything else" {
+    for bad in ["abc", "1.5", "1e3", "0x10", "", "12abc", "9007199254740993"] {
+        assert parsed("telegram_send", ["--chat-id", bad.clone()]).contains("--chat-id takes a whole number")
+    }
+    assert parsed("telegram_delete", ["--message-ids", "7", "--message-ids", "x"]).contains("--message-ids")
+    assert parsed("telegram_messages", ["--chat-id=-1001234567890", "--limit", "5"]) == "{\"chat_id\":-1001234567890,\"limit\":5}"
+}
+
+test "`--help` is help on its own, and text when it is the value of a flag" {
+    let send = tool("telegram_send")
+    assert wants_help(send, ["--help"])
+    assert wants_help(send, ["--silent", "-h"])
+    assert !wants_help(send, ["--text", "--help"])
+    assert wants_help(send, ["--chat-id", "--help"])
+    assert parsed("telegram_send", ["--text", "--help", "--silent"]) == "{\"text\":\"--help\",\"silent\":true}"
+    assert parsed("telegram_send", ["--text", "-h"]) == "{\"text\":\"-h\"}"
+}
+
+fn wrong(name: str, args: str) -> str {
+    let value = std.json.Value.parse(args) ?? std.json.Value.Null
+    match try opentg.tools.validate(tool(name), value) {
+        .Ok(_) => "",
+        .Err(e) => e.message.clone(),
+    }
+}
+
+test "arguments are checked as zod checked them, one line for each" {
+    assert wrong("telegram_send", "{\"chat_id\":\"x\",\"topic_id\":1.5,\"silent\":\"yes\"}")
+        == "chat_id: Invalid input: expected number, received string\nchat_name: Invalid input: expected string, received undefined\ntopic_id: Invalid input: expected int, received number\nsilent: Invalid input: expected boolean, received string"
+    assert wrong("telegram_chats", "{\"kind\":\"x\",\"limit\":0}")
+        == "kind: Invalid option: expected one of \"user\"|\"bot\"|\"group\"|\"channel\"\nlimit: Too small: expected number to be >=1"
+    assert wrong("telegram_delete", "{\"chat_id\":1,\"chat_name\":\"a\",\"message_ids\":[]}")
+        == "message_ids: Too small: expected array to have >=1 items"
+    assert wrong("telegram_search", "{\"query\":\"q\",\"since\":\"2026-02-29\",\"until\":\"2028-02-29\"}") == "since: Invalid ISO date"
+    assert wrong("telegram_chats", "null") == "arguments: Invalid input: expected object, received null"
+    assert wrong("telegram_chats", "{\"nobody\":1,\"limit\":200}") == ""
+}

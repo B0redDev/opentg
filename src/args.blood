@@ -1,0 +1,219 @@
+namespace opentg.args
+
+/// A flag a command takes.
+pub struct Opt {
+    name: str,
+    valued: bool = true,
+    /// Its one-letter form, 0 when it has none.
+    short: u8 = 0,
+}
+
+/// A flag as given; a boolean one has no value.
+pub struct Got {
+    name: str,
+    value: str = "",
+}
+
+fn refuse(message: str) -> opentg.Failed { opentg.Failed { message: message.clone() } }
+
+fn unexpected(arg: str) -> opentg.Failed {
+    refuse("Unexpected argument '$arg'. This command does not take positional arguments")
+}
+
+fn known(opts: Vec<Opt>, name: str) -> Option<u64> {
+    for i in 0..opts.len() {
+        if opts[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+/// Flags as node's `util.parseArgs` reads them, strict and without positionals, saying what it says.
+pub fn split(opts: Vec<Opt>, argv: [str]) -> Vec<Got> fails { opentg.Failed } {
+    let out: Vec<Got> = []
+    let i: u64 = 0
+    while i < argv.len() {
+        let arg = argv[i].clone()
+        i += 1
+        if arg == "--" {
+            if i < argv.len() { fail unexpected(argv[i]) }
+            break
+        }
+        if arg.len() < 2 || arg.byte(0) != '-' { fail unexpected(arg) }
+        if !arg.starts_with("--") {
+            // A group of one-letter flags.
+            for at in 1..arg.len() {
+                let c = arg.byte(at)
+                let found = false
+                for o in opts {
+                    if o.short == c {
+                        out.push(Got { name: o.name.clone() })
+                        found = true
+                        break
+                    }
+                }
+                if !found {
+                    let end: u64 = at + 1
+                    while !arg.is_char_boundary(end) {
+                        end += 1
+                    }
+                    let shown = if arg.len() == 2 { arg.clone() } else { "${arg[at..end]}" }
+                    fail refuse("Unknown option '$shown'")
+                }
+            }
+            continue
+        }
+        let eq: u64 = arg.find("=") ?? arg.len()
+        let flag: view str = arg[0..eq]
+        let .Some(at) = known(opts, arg[2..eq]) else { fail refuse("Unknown option '$flag'") }
+        if !opts[at].valued {
+            if eq < arg.len() { fail refuse("Option '$flag' does not take an argument") }
+            out.push(Got { name: opts[at].name.clone() })
+            continue
+        }
+        if eq < arg.len() {
+            out.push(Got { name: opts[at].name.clone(), value: "${arg[eq + 1..]}" })
+            continue
+        }
+        if i >= argv.len() { fail refuse("Option '$flag <value>' argument missing") }
+        if argv[i].len() > 1 && argv[i].byte(0) == '-' {
+            fail refuse("Option '$flag' argument is ambiguous.\nDid you forget to specify the option argument for '$flag'?\nTo specify an option argument starting with a dash use '$flag=-XYZ'.")
+        }
+        out.push(Got { name: opts[at].name.clone(), value: argv[i].clone() })
+        i += 1
+    }
+    out
+}
+
+/// The last value given for `name`.
+pub fn last(got: Vec<Got>, name: str) -> Option<str> {
+    let out: Option<str> = .None
+    for g in got {
+        if g.name == name { out = .Some(g.value.clone()) }
+    }
+    out
+}
+
+fn flag_name(key: str) -> str { key.replace("_", "-") }
+
+fn type_name(kind: opentg.tools.Kind) -> str {
+    match kind {
+        .Str => "string",
+        .Strs => "string",
+        .Int => "integer",
+        .Ints => "integer",
+        .Bool => "boolean",
+    }
+}
+
+pub fn help(command: str, t: opentg.tools.Tool) -> str {
+    let rows = ""
+    let required = ""
+    for p in t.params {
+        let name = flag_name(p.key)
+        let value = if p.kind == .Bool { "" } else { " <${type_name(p.kind)}>" }
+        let notes: Vec<str> = []
+        if p.required {
+            notes.push("required")
+            required.push(" --$name <${type_name(p.kind)}>")
+        }
+        if p.kind == .Strs || p.kind == .Ints { notes.push("repeatable") }
+        if p.description != "" { notes.push(p.description.clone()) }
+        if rows != "" { rows.push("\n") }
+        rows.push("  --$name$value  ${std.text.join(notes, "; ")}")
+    }
+    "opentg $command: ${t.description}\n\nUsage: opentg $command$required [flags]\n\n$rows"
+}
+
+/// `-` and digits.
+fn negative(arg: str) -> bool {
+    arg.len() > 1 && arg.byte(0) == '-' && digits(arg[1..])
+}
+
+fn digits(s: str) -> bool {
+    if s == "" { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < '0' || c > '9' { return false }
+    }
+    true
+}
+
+/// Whether `arg` is `--name` for a parameter of one of these kinds.
+fn names(t: opentg.tools.Tool, arg: str, texts_only: bool) -> bool {
+    if !arg.starts_with("--") { return false }
+    for p in t.params {
+        let kind = p.kind
+        let fits = if texts_only { kind == .Str || kind == .Strs } else { kind != .Bool }
+        if fits && flag_name(p.key) == arg[2..] { return true }
+    }
+    false
+}
+
+/// A value that looks like a flag stays the value of the flag before it: a negative id (`--chat-id -100…`),
+/// or a text that is `--help`. Otherwise the flag is taken for one with no value.
+fn join_values(t: opentg.tools.Tool, argv: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for arg in argv {
+        if !out.is_empty() {
+            let at = out.len() - 1
+            let value = if negative(arg) {
+                names(t, out[at], false)
+            } else {
+                (arg == "--help" || arg == "-h") && names(t, out[at], true)
+            }
+            if value {
+                out[at].push("=")
+                out[at].push(arg)
+                continue
+            }
+        }
+        out.push(arg.clone())
+    }
+    out
+}
+
+pub fn wants_help(t: opentg.tools.Tool, argv: [str]) -> bool {
+    for arg in join_values(t, argv) {
+        if arg == "--help" || arg == "-h" { return true }
+    }
+    false
+}
+
+fn integer(flag: str, raw: str) -> i64 fails { opentg.Failed } {
+    let wrong = refuse("--$flag takes a whole number, not \"$raw\".")
+    if !digits(raw) && !negative(raw) { fail wrong }
+    let n = try { std.num.parse_i64(raw)? } catch { _ => fail wrong }
+    if n > 9007199254740991 || n < -9007199254740991 { fail wrong }
+    n
+}
+
+/// Turns `--chat-id -100 --files a --files b` into the tool's arguments; the daemon validates them.
+pub fn parse(t: opentg.tools.Tool, argv: [str]) -> std.json.Value fails { opentg.Failed } {
+    let opts: Vec<Opt> = []
+    for p in t.params {
+        opts.push(Opt { name: flag_name(p.key), valued: p.kind != .Bool })
+    }
+    let got = split(opts, join_values(t, argv))?
+    let out = std.json.object()
+    for p in t.params {
+        let name = flag_name(p.key)
+        let values: Vec<std.json.Value> = []
+        for g in got {
+            if g.name != name { continue }
+            if p.kind == .Bool {
+                values.push(.Bool(true))
+            } else if p.kind == .Int || p.kind == .Ints {
+                values.push(std.json.Value.from_i64(integer(name, g.value)?))
+            } else {
+                values.push(.Str(g.value.clone()))
+            }
+        }
+        if values.is_empty() { continue }
+        if p.kind == .Strs || p.kind == .Ints {
+            out.push(p.key, opentg.util.list(values))
+        } else {
+            out.push(p.key, values[values.len() - 1])
+        }
+    }
+    out.finish()
+}

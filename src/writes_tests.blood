@@ -1,0 +1,115 @@
+namespace opentg.writes
+
+fn header() -> str { "${opentg.text.UNTRUSTED}at\tstatus\tcommand\tchat\tmessages\tdetail\n" }
+
+fn local(iso: str) -> str needs { std.sys.Clock } fails { std.Malformed } {
+    opentg.text.when(std.time.parse_rfc3339(iso)?.ns / 1_000_000_000)
+}
+
+fn log(lines: Vec<str>) needs { std.sys.Env, std.sys.Fs } fails { opentg.Failed, std.sys.IoError } {
+    opentg.paths.make_home()?
+    std.sys.write_text(opentg.paths.writes(), "${std.text.join(lines, "\n")}\n")?
+}
+
+fn sent(at: str, chat_id: i64, status: str, detail: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("at", at)
+    w.field_str("tool", "telegram_send")
+    w.field_i64("chat_id", chat_id)
+    w.field_u64("messages", 1)
+    w.field_str("status", status)
+    w.field_str("detail", detail)
+    w.end_object()
+    w.finish()
+}
+
+fn run(argv: [str]) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    match try writes(argv) {
+        .Ok(out) => out.clone(),
+        .Err(e) => "refused: ${e.message}",
+    }
+}
+
+/// The first column of each row.
+fn times(argv: [str]) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let out = ""
+    let rows = run(argv).split("\n")
+    for i in 2..rows.len() {
+        let cells = rows[i].split("\t")
+        out.push(cells[0])
+        out.push(";")
+    }
+    out
+}
+
+test "both line shapes print in time order and a line that is not a write is skipped" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("opentg-writes")?
+        defer std.test.TempDir.close_quiet(move dir)
+        provide { std.sys.Env.Overlay(std.sys.EnvPatch.new().set("OPENTG_HOME", dir.path())?) } {
+            log([
+                sent("2026-12-14T10:12:00.000Z", 42, "sent", "Sent #7 to Mario Rossi (@mariorossi)."),
+                "not json",
+                "{\"at\":\"2026-12-10T09:00:00.000Z\",\"tool\":\"telegram_mark_read\",\"result\":\"Marked read.\"}",
+                "{\"at\":\"yesterday\",\"tool\":\"telegram_send\",\"result\":\"Sent #1.\"}",
+                "{\"hello\":\"world\"}",
+            ])?
+            assert run([])
+                == "${header()}${local("2026-12-10T09:00:00.000Z")?}\tsent\tmark-read\t\t\tMarked read.\n${local("2026-12-14T10:12:00.000Z")?}\tsent\tsend\t42\t1\tSent #7 to Mario Rossi (@mariorossi)."
+        }
+    }
+}
+
+test "status, chat, day and limit narrow the rows, and a group id may be negative" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("opentg-writes")?
+        defer std.test.TempDir.close_quiet(move dir)
+        provide { std.sys.Env.Overlay(std.sys.EnvPatch.new().set("OPENTG_HOME", dir.path())?) } {
+            log([
+                sent("2026-12-01T12:00:00.000Z", 42, "attempt", "dialog"),
+                sent("2026-12-02T12:00:00.000Z", 42, "denied", "The user denied it."),
+                sent("2026-12-03T12:00:00.000Z", -1001, "denied", "The user denied it."),
+                sent("2026-12-04T12:00:00.000Z", 42, "sent", "Sent #9."),
+            ])?
+            let second = local("2026-12-02T12:00:00.000Z")?
+            let third = local("2026-12-03T12:00:00.000Z")?
+            let fourth = local("2026-12-04T12:00:00.000Z")?
+            assert times(["--status", "denied"]) == "$second;$third;"
+            assert times(["--chat-id", "42"]).split(";").len() == 4
+            assert times(["--chat-id", "-1001"]) == "$third;"
+            assert times(["--since", "2026-12-03"]) == "$third;$fourth;"
+            assert times(["--limit", "1"]) == "$fourth;"
+            assert run(["--status", "failed"]) == "No writes match."
+        }
+    }
+}
+
+test "a detail with a tab and a newline stays on one row" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("opentg-writes")?
+        defer std.test.TempDir.close_quiet(move dir)
+        provide { std.sys.Env.Overlay(std.sys.EnvPatch.new().set("OPENTG_HOME", dir.path())?) } {
+            log([sent("2026-12-14T10:12:00.000Z", 42, "failed", "bad\tcell\n2026-12-14 10:13\tsent\tsend\t42\t1\tforged")])?
+            let rows = run([]).split("\n")
+            assert rows.len() == 3
+            assert rows[2].split("\t").len() == 6
+        }
+    }
+}
+
+test "a flag that cannot be read says what it takes, help lists them and no log says so" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("opentg-writes")?
+        defer std.test.TempDir.close_quiet(move dir)
+        provide { std.sys.Env.Overlay(std.sys.EnvPatch.new().set("OPENTG_HOME", dir.path())?) } {
+            assert run([]) == "Nothing has been written yet."
+            assert run(["--status", "nope"]).contains("attempt, sent, denied, failed")
+            assert run(["--chat-id", "abc"]) == "refused: --chat-id takes a whole number, not \"abc\"."
+            assert run(["--limit", "0"]) == "refused: --limit takes a whole number from 1 to 1000, not \"0\"."
+            assert run(["--since", "2026-02-31"]) == "refused: --since takes a day like 2026-12-24"
+            assert run(["--help"]).contains("--limit <integer>")
+            assert run(["-h"]).contains("--limit <integer>")
+        }
+    }
+}

@@ -1,0 +1,83 @@
+namespace opentg.paths
+
+pub fn user_home() -> str needs { std.sys.Env } {
+    std.sys.home_dir() ?? "/"
+}
+
+/// Everything opentg keeps: its config, the daemon's socket and logs, and the secrets when they live in a file.
+pub fn home() -> str needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("OPENTG_HOME") is .Some(set) { return set }
+    let state = std.sys.Env.var_non_empty("XDG_STATE_HOME") ?? std.path.join(user_home(), ".local/state")
+    std.path.join(state, "opentg")
+}
+
+pub fn config() -> str needs { std.sys.Env } { std.path.join(home(), "config.json") }
+pub fn socket() -> str needs { std.sys.Env } { std.path.join(home(), "daemon.sock") }
+pub fn log() -> str needs { std.sys.Env } { std.path.join(home(), "daemon.log") }
+pub fn writes() -> str needs { std.sys.Env } { std.path.join(home(), "writes.log") }
+pub fn downloads() -> str needs { std.sys.Env } { std.path.join(user_home(), "Downloads/opentg") }
+
+/// Makes home() for this user alone, mode 700.
+pub fn make_home() needs { std.sys.Env, std.sys.Fs } fails { opentg.Failed } {
+    let dir = home()
+    try {
+        if !std.sys.Fs.exists(dir)? {
+            if std.path.parent_view(dir) is .Some(up) { std.sys.Fs.make_dir_all(up.clone())? }
+            // Another start may have just made it.
+            if (try std.sys.Fs.create_dir_mode(dir, 448)) is .Err(e) && !(e.kind is .Exists) { fail e }
+        }
+        // The mode above is for a folder it makes: one that was there before keeps the one it had.
+        let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(dir))?
+        if (st.mode & 511) != 448 {
+            let fd = std.sys.Fs.open(dir, .Read)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.set_file_mode(fd, 448)?
+        }
+    } catch {
+        e => fail opentg.Failed.io(e),
+    }
+}
+
+/// Writes a file only the user can read, all of it or none: a reader never finds half of it.
+pub fn write_private(path: str, data: str) needs { std.sys.Env, std.sys.Fs } fails { opentg.Failed } {
+    make_home()?
+    let (pid, nonce) = std.sys.Fs.temp_seed(path)
+    let temp = "$path.$pid.$nonce.tmp"
+    try {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temp), .CreateNew, 384)?
+        defer discard(temp)
+        {
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.write_all(fd, data)?
+        }
+        std.sys.Fs.rename(temp, path)?
+    } catch {
+        e => fail opentg.Failed.io(e),
+    }
+}
+
+fn discard(path: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove(path)
+}
+
+/// How an MCP client starts this program: absolute, through the link on PATH when it is this same binary.
+pub fn launcher() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { opentg.Failed } {
+    let own = try { std.sys.Process.self_path()? } catch { e => fail opentg.Failed.io(e) }
+    if std.sys.which("opentg", .BinaryOnly) is .Some(linked) {
+        let a = try std.sys.Fs.resolve(linked)
+        let b = try std.sys.Fs.resolve(own)
+        if a is .Ok(real) && b is .Ok(mine) && real == mine { return linked }
+    }
+    own
+}
+
+/// Changes whenever the program or the config does: a daemon started before the change runs a stale one.
+pub fn build() -> str needs { std.sys.Env, std.sys.Fs } {
+    let hash = std.crypto.Sha1.new()
+    if (try std.sys.Fs.read(config())) is .Ok(bytes) { hash.update(bytes) }
+    // Followed, so the daemon sees the file it was started from even once a new one took its name.
+    if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str("/proc/self/exe"))) is .Ok(st) {
+        hash.update("\n${st.inode} ${st.len} ${st.modified.ns}")
+    }
+    "${opentg.VERSION}:${opentg.util.hex(hash.finish())}"
+}

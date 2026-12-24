@@ -1,0 +1,168 @@
+namespace opentg.rpc
+
+/// The most a request may carry, in bytes.
+pub const BODY: u64 = 1048576
+/// What a daemon that is up answers a ping or a stop within, in seconds.
+const QUICK: u64 = 5
+/// How long a new daemon may take to connect and listen.
+const START_NS: u64 = 60_000_000_000
+
+/// The longest a call may take, in seconds: a `wait` of 280 seconds, or a write after the two minutes of its
+/// window, queued behind another; two hours for a file of up to a gigabyte over a slow line.
+pub fn limit_of(tool: str) -> u64 {
+    if tool == "telegram_download" || tool == "telegram_transcribe" || tool == "telegram_send" { 7200 } else { 600 }
+}
+
+fn how_long(tool: str) -> u64 {
+    if tool == "ping" || tool == "stop" { QUICK } else { limit_of(tool) + QUICK }
+}
+
+/// A call as it goes over the socket.
+pub fn request(tool: str, args: std.json.Value, mcp: bool) -> str fails { opentg.Failed } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("tool", tool)
+    w.key("args")
+    w.value(args)
+    if mcp { w.field_str("via", "mcp") }
+    w.end_object()
+    let body = w.finish()
+    if body.len() > BODY { fail opentg.Failed { message: "Too much to send in one call: the limit is $BODY bytes." } }
+    body
+}
+
+/// A connection to the daemon with `body` already on its way.
+pub fn send(body: str) -> std.os.Fd needs { std.sys.Env, std.sys.Unix, std.sys.Net } fails { opentg.Failed } {
+    let conn = try { std.sys.Unix.connect(opentg.paths.socket())? } catch {
+        _ => fail opentg.Failed { message: "The opentg daemon is not running." },
+    }
+    // A daemon that refuses a request answers before it has read it all: its answer is still to be read.
+    let _ = try std.sys.Net.send(conn, body)
+    let _ = try std.sys.Net.shutdown_write(conn)
+    conn
+}
+
+/// The daemon's answer to the request on `conn`, waiting at most `seconds`.
+pub fn receive(move conn: std.os.Fd, seconds: u64) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { opentg.Failed } {
+    defer std.sys.Net.close_quiet(move conn)
+    let got = std.bytes.Bytes.new()
+    let deadline = std.sys.Clock.now() + seconds * 1_000_000_000
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= deadline { fail opentg.Failed { message: "The opentg daemon did not answer in time." } }
+        if !(opentg.util.readable(conn, deadline - now) ?? true) { continue() }
+        let n = try { std.sys.Net.recv(conn, mut got)? } catch {
+            std.sys.IoError { kind, path } => fail opentg.Failed { message: "$path: ${std.sys.IoKind.message(kind)}" },
+        }
+        if n == 0 { break }
+        continue()
+    }
+    let unreadable = opentg.Failed { message: "The opentg daemon did not answer." }
+    let reply = try { std.json.Value.parse_bytes(got.view_of())? } catch { _ => fail unreadable }
+    if opentg.util.str_of(reply, "error") is .Some(message) { fail opentg.Failed { message: message.clone() } }
+    let .Some(ok) = opentg.util.str_of(reply, "ok") else { fail unreadable }
+    ok
+}
+
+pub fn post(tool: str, args: std.json.Value, mcp: bool) -> str needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { opentg.Failed } {
+    receive(send(request(tool, args, mcp)?)?, how_long(tool))?
+}
+
+fn nothing() -> std.json.Value { std.json.object().finish() }
+
+/// The build of the running daemon, or `.None` when none answers.
+fn running() -> Option<str> needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let answer = try post("ping", nothing(), false)
+    match answer {
+        .Ok(stamp) => .Some(stamp.clone()),
+        .Err(_) => .None,
+    }
+}
+
+pub fn up() -> bool needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    running().is_some()
+}
+
+/// The last thing written to the log after byte `from`: why the daemon that just ended did.
+fn last_line(path: str, from: u64) -> str needs { std.sys.Fs } {
+    let bytes = try std.sys.Fs.read(path)
+    let .Ok(all) = bytes else { return "" }
+    if all.len() <= from { return "" }
+    let text = std.text.from_utf8_lossy(all.view_of()[from..])
+    let lines = text.trim().split("\n")
+    if lines.is_empty() { "" } else { "${lines[lines.len() - 1].trim()}" }
+}
+
+fn start() needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { opentg.Failed } {
+    opentg.paths.make_home()?
+    let log = opentg.paths.log()
+    try {
+        let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(log), .Append, 384)?
+        let before = std.sys.Fs.size(file) ?? 0
+        std.sys.Fs.close_quiet(move file)
+        let command = std.sys.command(std.sys.Process.self_path()?)
+        std.sys.arg(mut command, "daemon")
+        let daemon = std.sys.spawn_io(command, std.sys.SpawnOptions {
+            stdin: .Null,
+            stdout: .File { path: log.clone(), append: true },
+            stderr: .File { path: log.clone(), append: true },
+            own_group: true,
+            reset_sigpipe: true,
+            detached: true,
+        })?
+        let began = std.sys.Clock.now()
+        // Another start may have won: the daemon of this one then ends, and the winner's answers.
+        let failed = loop {
+            let gone = (try daemon.try_wait()) is .Ok(ended) && ended.is_some()
+            if up() { break false }
+            if gone || std.sys.Clock.now() - began > START_NS { break true }
+            std.sys.Clock.sleep(std.time.millis(100))
+            continue()
+        }
+        match move std.sys.IoChild.detach(move daemon) {
+            .Ok(_) => {},
+            // Only Windows can refuse.
+            .Err(refused) => {
+                let std.sys.IoDetachError { child, error: _ } = move refused
+                std.sys.IoChild.abort(move child)
+            },
+        }
+        if failed {
+            let why = last_line(log, before)
+            let message = if why == "" { "The opentg daemon did not start, see $log" } else { "The opentg daemon did not start: $why" }
+            fail opentg.Failed { message }
+        }
+    } catch {
+        std.sys.IoError { path, kind } => fail opentg.Failed { message: "$path: ${std.sys.IoKind.message(kind)}" },
+        opentg.Failed { message } => fail opentg.Failed { message: message.clone() },
+    }
+}
+
+/// Leaves a daemon of this very build running; the ping keeps a write from ever being sent twice.
+pub fn ensure() needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { opentg.Failed } {
+    let stamp = running()
+    if stamp is .Some(s) && s == opentg.paths.build() { return }
+    // A daemon runs the code it was started from: one older than the code on disk is replaced, unless another call
+    // already did, which the daemon sees from the stamp it is told.
+    if stamp is .Some(old) {
+        let args = std.json.object()
+        args.push("build", .Str(old.clone()))
+        let _ = try post("stop", args.finish(), false)
+    }
+    start()?
+}
+
+/// Runs a tool in the daemon, starting it first when `autostart`.
+pub fn call(tool: str, args: std.json.Value, autostart: bool, mcp: bool) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { opentg.Failed } {
+    if autostart {
+        ensure()?
+    } else if !up() {
+        fail opentg.Failed { message: "The opentg daemon is not running." }
+    }
+    post(tool, args, mcp)?
+}
+
+/// A call with no arguments, such as `status`.
+pub fn ask(tool: str, autostart: bool) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { opentg.Failed } {
+    call(tool, nothing(), autostart, false)?
+}

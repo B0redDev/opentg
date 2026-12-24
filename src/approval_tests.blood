@@ -1,0 +1,192 @@
+namespace opentg.approval
+
+fn request() -> Approval {
+    Approval {
+        layout: "slip",
+        title: "Send to Mario Rossi?",
+        action: "Send",
+        danger: false,
+        chat_name: "Mario Rossi",
+        chat_detail: "@mariorossi · private chat",
+        text: "hello",
+    }
+}
+
+fn window(dir: str) -> Window {
+    Window { screen: true, home: dir.clone(), env: ["PATH=/usr/bin:/bin"], opener: "", seconds: 20 }
+}
+
+/// A browser that does `body` with the page: `req METHOD path` talks to it.
+fn browser(dir: str, name: str, body: str) -> Window needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(dir, name)
+    opentg.testing.script(path, "#!/bin/bash\nurl=$${1#--app=}\nport=$${url#http://127.0.0.1:}; port=$${port%%/*}\ntoken=$${url##*/}\nreq() { exec 3<>/dev/tcp/127.0.0.1/$$port; printf '%s %s HTTP/1.1\\r\\nHost: x\\r\\n\\r\\n' \"$$1\" \"$$2\" >&3; cat <&3; exec 3<&-; }\n$body\n")?
+    let w = window(dir)
+    w.browser = path
+    w
+}
+
+/// `opentg-window` as a shell script, with a page behind it that approves and counts that it was asked.
+fn native_window(dir: str, name: str, body: str) -> Window needs { std.sys.Fs } fails { std.sys.IoError } {
+    let w = browser(dir, "page-$name", "echo asked >> $dir/pages\nreq POST /$$token/approve >/dev/null\nsleep 30")?
+    let path = std.path.join(dir, name)
+    opentg.testing.script(path, "#!/bin/sh\n$body")?
+    w.native = path
+    w
+}
+
+fn asked(w: Window) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    ask_in(request(), w) ?? false
+}
+
+test "the window approves only through its own address, and a message cannot break out of its page" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("opentg-window")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let at = dir.path()
+        let w = browser(at, "approves", "req GET /$$token > $at/page\nreq POST /guess/approve > $at/guess\nreq POST /$$token/approve >/dev/null\nsleep 30")?
+        let evil = request()
+        evil.text = "</script><script>alert(1)</script> $& "
+        assert ask_in(evil, w)?
+        let page = opentg.testing.read("$at/page")
+        assert page.starts_with("HTTP/1.1 200 OK")
+        assert page.contains("cache-control: no-store")
+        assert !page.contains("<script>alert(1)")
+        assert page.contains("\\u003c/script>\\u003cscript>alert(1)\\u003c/script> $& ")
+        assert opentg.testing.read("$at/guess").starts_with("HTTP/1.1 404")
+    }
+}
+
+test "a deny, a closed window and no answer in time are all a no" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("opentg-window")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let at = dir.path()
+        assert !asked(browser(at, "denies", "req POST /$$token/deny >/dev/null\nsleep 30")?)
+        assert !asked(browser(at, "closed", "exit 0")?)
+        let late = browser(at, "silent", "sleep 30")?
+        late.seconds = 1
+        assert !asked(late)
+    }
+}
+
+test "a machine with no screen is told so, and a write given up on is not shown" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.with_prefix("opentg-window")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let at = dir.path()
+        let w = browser(at, "counts", "echo shown >> $at/shown\nsleep 30")?
+        w.screen = false
+        let why = match try ask_in(request(), w) {
+            .Ok(_) => "",
+            .Err(e) => e.message.clone(),
+        }
+        assert why.starts_with("This machine has no screen")
+        w.screen = true
+        scope {
+            std.tasks.scope_token().cancel()
+            assert !asked(w)
+        }
+        assert !std.sys.Fs.exists("$at/shown")?
+    }
+}
+
+test "a second write waits for the answer to the first" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.with_prefix("opentg-window")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let at = dir.path()
+        let first = browser(at, "first", "echo start >> $at/log\nsleep 0.3\necho end >> $at/log\nreq POST /$$token/deny >/dev/null\nsleep 30")?
+        let second = browser(at, "second", "echo start >> $at/log\nsleep 0.3\necho end >> $at/log\nreq POST /$$token/approve >/dev/null\nsleep 30")?
+        scope {
+            let a = fork { asked(first) }
+            let b = fork { asked(second) }
+            assert !std.tasks.Task.join_ok(move a)
+            assert std.tasks.Task.join_ok(move b)
+        }
+        assert opentg.testing.read("$at/log") == "start\nend\nstart\nend\n"
+    }
+}
+
+test "the native window gets the request on its stdin; only one that cannot start leaves the question to the page" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("opentg-window")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let at = dir.path()
+        assert asked(native_window(at, "reads", "grep -q '\"seconds\":20' && echo approve || echo deny")?)
+        assert !asked(native_window(at, "denies", "echo deny")?)
+        // Killed, crashed or saying more than its answer: a no, and no page that an agent could answer instead.
+        assert !asked(native_window(at, "killed", "kill -9 $$$$")?)
+        assert !asked(native_window(at, "fails", "exit 1")?)
+        assert !asked(native_window(at, "approves-failing", "echo approve; exit 1")?)
+        assert !asked(native_window(at, "chatty", "echo approve; echo approve")?)
+        assert !std.sys.Fs.exists("$at/pages")?
+        assert asked(native_window(at, "cannot-start", "exit 127")?)
+        assert opentg.testing.read("$at/pages") == "asked\n"
+
+        // Its time up: a no, and no page after it.
+        let waits = native_window(at, "waits", "exec sleep 30")?
+        waits.seconds = 1
+        assert !asked(waits)
+        assert opentg.testing.read("$at/pages") == "asked\n"
+    }
+}
+
+test "a window that answers and then hangs is a no once its grace is over, not after the two minutes" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("opentg-window")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let at = dir.path()
+        let hangs = native_window(at, "hangs", "echo approve; exec sleep 30")?
+        hangs.grace_ms = 200
+        let began = std.sys.Clock.now()
+        assert !asked(hangs)
+        // A deny needs no exit to be believed.
+        assert !asked(native_window(at, "denies-hanging", "echo deny; exec sleep 30")?)
+        assert std.sys.Clock.now() - began < 10_000_000_000
+        // The answer without a newline and an exit 0 is the same answer.
+        assert asked(native_window(at, "bare", "printf approve")?)
+    }
+}
+
+test "a window that talks too much is a no, with its output cut short" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("opentg-window")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let at = dir.path()
+        let flood = "head -c 200000 /dev/zero | tr '\\0' x"
+        assert !asked(native_window(at, "floods", flood)?)
+        assert !asked(native_window(at, "floods-after", "echo approve; $flood")?)
+        assert !asked(native_window(at, "floods-before", "$flood; echo; echo approve")?)
+    }
+}
+
+test "what the window says on stderr is read and cut, and logged only when it is a no" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("opentg-window")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let at = dir.path()
+        // More than a pipe holds: a daemon that did not read it would wait for the window, and the window for it.
+        let noisy = "head -c 300000 /dev/zero | tr '\\0' e >&2"
+        assert asked(native_window(at, "noisy", "$noisy; echo approve")?)
+        assert opentg.testing.read("$at/daemon.log") == ""
+        assert !asked(native_window(at, "crashes", "echo boom >&2; $noisy; exit 1")?)
+        let log = opentg.testing.read("$at/daemon.log")
+        assert log.starts_with("opentg-window: boom\neeee")
+        assert log.len() < 1100
+    }
+}
+
+test "nothing that loads code reaches the window's environment, and the screen is the environment's to say" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("opentg-window")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let patch = std.sys.EnvPatch.new().set("OPENTG_HOME", dir.path())?.set("LD_PRELOAD", "/tmp/x.so")?.set("GTK_MODULES", "x")?.set("DISPLAY", ":0")?
+        provide { std.sys.Env.Overlay(patch) } {
+            let w = installed()
+            assert w.screen
+            assert w.home == dir.path()
+            assert w.env.contains("DISPLAY=:0")
+            assert !w.env.any({ pair => pair.starts_with("LD_") || pair.starts_with("GTK_MODULES") })
+        }
+    }
+}

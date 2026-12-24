@@ -1,0 +1,257 @@
+namespace opentg.setup
+
+fn agent(home: str, name: str, omp: str) -> opentg.agents.Agent {
+    let all = opentg.agents.all(home, omp)
+    let at: u64 = all.find_index { a => a.name == name } ?? 0
+    assert all[at].name == name
+    all[at].clone()
+}
+
+fn backups(dir: str, name: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<str> = []
+    for entry in std.sys.Fs.list(dir)? {
+        if entry.name.starts_with("$name.") && entry.name.ends_with(".bak") {
+            out.push(opentg.testing.read(std.path.join(dir, entry.name)))
+        }
+    }
+    out
+}
+
+fn ids(list: Vec<opentg.agents.Agent>) -> str {
+    let out = ""
+    for a in list {
+        out.push(a.id)
+        out.push(";")
+    }
+    out
+}
+
+test "a config from before 0.3.1 can only keep a policy stricter than the window" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("opentg-setup")?
+        defer std.test.TempDir.close_quiet(move dir)
+        provide { std.sys.Env.Overlay(std.sys.EnvPatch.new().set("OPENTG_HOME", dir.path())?) } {
+            let got = ""
+            for writes in ["agent", "dialog", "draft", "readonly", "nonsense"] {
+                std.sys.write_text(opentg.paths.config(), "{\"store\":{\"kind\":\"file\"},\"writes\":\"$writes\"}")?
+                got.push(opentg.config.legacy_writes()?)
+                got.push(";")
+            }
+            assert got == ";;draft;readonly;;"
+        }
+    }
+}
+
+test "Claude Code gets its ask rules next to the settings it already has, once" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("opentg-claude")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let settings = std.path.join(dir.path(), ".claude/settings.json")
+        std.sys.Fs.make_dir_all(std.path.join(dir.path(), ".claude"))?
+        std.sys.write_text(settings, "{\"model\":\"opus\",\"permissions\":{\"allow\":[\"Bash(ls *)\"],\"ask\":[\"Bash(rm *)\"]}}")?
+        let claude = agent(dir.path(), "Claude Code", "omp")
+        assert claude.missing()?.len() == 2
+        claude.install()?
+        claude.install()?
+        let rules = ""
+        for verb in opentg.agents.gated() {
+            rules.push(",\"Bash(opentg $verb *)\"")
+        }
+        let written = std.json.Value.parse(opentg.testing.read(settings))?.encode()
+        assert written == "{\"model\":\"opus\",\"permissions\":{\"allow\":[\"Bash(ls *)\"],\"ask\":[\"Bash(rm *)\"$rules]}}"
+        assert opentg.testing.read(std.path.join(dir.path(), ".claude/skills/opentg/SKILL.md")).contains("name: opentg")
+        assert claude.missing()?.is_empty()
+    }
+}
+
+test "Codex gets one prompt rule per write command after its own rules, once" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("opentg-codex")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let rules = std.path.join(dir.path(), ".codex/rules/default.rules")
+        std.sys.Fs.make_dir_all(std.path.join(dir.path(), ".codex/rules"))?
+        std.sys.write_text(rules, "prefix_rule(pattern=[\"git\", \"add\"], decision=\"allow\")")?
+        let codex = agent(dir.path(), "Codex", "omp")
+        codex.install()?
+        codex.install()?
+        let want = "prefix_rule(pattern=[\"git\", \"add\"], decision=\"allow\")\n"
+        for verb in opentg.agents.gated() {
+            want.push("prefix_rule(pattern=[\"opentg\", \"$verb\"], decision=\"prompt\")\n")
+        }
+        assert opentg.testing.read(rules) == want
+        assert codex.missing()?.is_empty()
+    }
+}
+
+test "every command that sends or changes something is gated, and a draft is not" {
+    assert std.text.join(opentg.agents.gated(), " ") == "send edit delete unschedule forward react mark-read"
+}
+
+test "Cursor gets opentg's MCP server next to the ones it has, once" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("opentg-cursor")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let file = std.path.join(dir.path(), ".cursor/mcp.json")
+        std.sys.Fs.make_dir_all(std.path.join(dir.path(), ".cursor"))?
+        std.sys.write_text(file, "{\"mcpServers\":{\"codegraph\":{\"command\":\"codegraph\"}},\"other\":1}")?
+        let cursor = agent(dir.path(), "Cursor", "omp")
+        assert cursor.missing()?[0].contains(file)
+        cursor.install()?
+        cursor.install()?
+        let written = std.json.Value.parse(opentg.testing.read(file))?
+        assert written.get("other")?.encode() == "1"
+        let servers = written.get("mcpServers")?
+        assert servers.get("codegraph")?.encode() == "{\"command\":\"codegraph\"}"
+        assert servers.get("telegram")?.get("args")?.encode() == "[\"mcp\"]"
+        assert cursor.missing()?.is_empty()
+        assert backups(std.path.join(dir.path(), ".cursor"), "mcp.json")?.len() == 1
+    }
+}
+
+test "Claude Desktop is found by its folder" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("opentg-desktop")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let desktop = agent(dir.path(), "Claude Desktop", "omp")
+        assert !desktop.found()
+        std.sys.Fs.make_dir_all(std.path.join(dir.path(), ".config/Claude"))?
+        assert desktop.found()
+        desktop.install()?
+        assert opentg.testing.read(std.path.join(dir.path(), ".config/Claude/claude_desktop_config.json")).contains("\"telegram\"")
+    }
+}
+
+test "files opentg overwrites are kept beside the new ones" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("opentg-backup")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let claude = std.path.join(dir.path(), ".claude")
+        let codex = std.path.join(dir.path(), ".codex")
+        std.sys.Fs.make_dir_all(std.path.join(claude, "skills/opentg"))?
+        std.sys.Fs.make_dir_all(std.path.join(codex, "rules"))?
+        let settings = "{\"model\":\"opus\"}"
+        std.sys.write_text(std.path.join(claude, "settings.json"), settings)?
+        std.sys.write_text(std.path.join(claude, "skills/opentg/SKILL.md"), "my own skill")?
+        std.sys.write_text(std.path.join(codex, "rules/default.rules"), "prefix_rule(pattern=[\"ls\"], decision=\"allow\")\n")?
+        agent(dir.path(), "Claude Code", "omp").install()?
+        agent(dir.path(), "Codex", "omp").install()?
+        assert std.text.join(backups(claude, "settings.json")?, "|") == settings
+        assert std.text.join(backups(std.path.join(claude, "skills/opentg"), "SKILL.md")?, "|") == "my own skill"
+        assert std.text.join(backups(std.path.join(codex, "rules"), "default.rules")?, "|") == "prefix_rule(pattern=[\"ls\"], decision=\"allow\")\n"
+        // Nothing changes on a second run, so nothing is copied again.
+        agent(dir.path(), "Claude Code", "omp").install()?
+        assert backups(claude, "settings.json")?.len() == 1
+    }
+}
+
+test "--agents takes exact names, or none alone" {
+    let all = opentg.agents.all("/nowhere", "omp")
+    assert ids(opentg.agents.named("omp, Claude", all)?) == "omp;claude;"
+    assert opentg.agents.named("none", all)?.is_empty()
+    for list in ["c", "cod", "", "omp,", "none,omp", "claude code"] {
+        let refused = match try opentg.agents.named(list.clone(), all) {
+            .Ok(_) => "",
+            .Err(e) => e.message.clone(),
+        }
+        assert refused.starts_with("--agents takes")
+    }
+}
+
+test "setup and doctor keep to the agents picked and still there, and without a pick take the ones found" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("opentg-chosen")?
+        defer std.test.TempDir.close_quiet(move dir)
+        std.sys.Fs.make_dir_all(std.path.join(dir.path(), ".cursor"))?
+        let all = opentg.agents.all(dir.path(), "omp")
+        assert ids(opentg.agents.chosen(.Some(["cursor", "claude-desktop"]), all)) == "cursor;"
+        assert opentg.agents.chosen(.Some([]), all).is_empty()
+        let found = ids(opentg.agents.chosen(.None, all))
+        assert found.contains("cursor;")
+        assert !found.contains("claude-desktop;")
+    }
+}
+
+test "a choice that is no option is asked again; Enter takes the first" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text("x\n0\n3\n1.5\n2\n\n")
+        assert choose("Which?", ["A", "B"]) == 1
+        assert std.sys.Stdio.Capture.stdout_text()?.split("Choice [1]:").len() == 6
+        assert choose("Which?", ["A", "B"]) == 0
+    }
+}
+
+/// An `omp` that keeps `bash.patterns` in files: `get.json` as merged, `list.json` as the user's own.
+fn fake_omp(dir: str, stored: str, project: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let omp = std.path.join(dir, "omp")
+    opentg.testing.script(omp, "#!/bin/sh\ncase \"$$2\" in\n  get) cat $dir/get.json ;;\n  list) cat $dir/list.json ;;\n  set) printf '{\"key\":\"bash.patterns\",\"value\":%s}' \"$$4\" > $dir/get.json; printf '{\"bash.patterns\":{\"value\":%s}}' \"$$4\" > $dir/list.json; printf '%s' \"$$4\" >> $dir/sets ;;\n  path) echo $dir ;;\nesac\n")?
+    let merged = if project == "" { stored.clone() } else if stored == "" { project.clone() } else { "$project,$stored" }
+    std.sys.write_text(std.path.join(dir, "get.json"), "{\"key\":\"bash.patterns\",\"value\":[$merged]}")?
+    std.sys.write_text(std.path.join(dir, "list.json"), "{\"bash.patterns\":{\"value\":[$stored]}}")?
+    omp
+}
+
+fn rules(dir: str) -> str needs { std.sys.Fs } { opentg.testing.read(std.path.join(dir, "sets")) }
+
+fn rule(glob: str, approval: str) -> str { "{\"match\":\"$glob\",\"approval\":\"$approval\"}" }
+
+fn prompts() -> str {
+    let out: Vec<str> = []
+    for verb in opentg.agents.gated() {
+        out.push(rule("*opentg $verb*", "prompt"))
+    }
+    std.text.join(out, ",")
+}
+
+test "omp: the rules of the folder setup runs in are not copied into the user's own" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("opentg-omp")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let omp = fake_omp(dir.path(), "", rule("make *", "allow"))?
+        agent(dir.path(), "omp", omp).install()?
+        assert rules(dir.path()) == "[${prompts()}]"
+    }
+}
+
+test "omp: the user's own rule denying a write stays ahead of opentg's prompt" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("opentg-omp")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let deny = rule("*opentg delete*", "deny")
+        let omp = fake_omp(dir.path(), "${rule("*opentg*", "allow")},$deny", "")?
+        agent(dir.path(), "omp", omp).install()?
+        assert rules(dir.path()).starts_with("[$deny,")
+        assert !rules(dir.path()).contains(rule("*opentg delete*", "prompt"))
+    }
+}
+
+test "omp: an allow rule ahead of the approval rules is found, and the rules move in front of it" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("opentg-omp")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let allowed = "${rule("git *", "allow")},${rule("*opentg*", "allow")}"
+        let omp = fake_omp(dir.path(), "$allowed,${prompts()}", "")?
+        std.sys.write_text(std.path.join(dir.path(), "config.yml"), "bash: {}\n")?
+        let wired = agent(dir.path(), "omp", omp)
+        assert std.text.join(wired.missing()?, "|").contains("an allow rule in bash.patterns comes before them")
+        wired.install()?
+        assert rules(dir.path()) == "[${prompts()},$allowed]"
+        assert std.text.join(backups(dir.path(), "config.yml")?, "|") == "bash: {}\n"
+        assert wired.missing()?.is_empty()
+    }
+}
+
+test "omp: rules that allow other commands change nothing, and an allow with the same match is not ours" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("opentg-omp")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let elsewhere = "${rule("opentg chats*", "allow")},{\"path\":\"/work\",\"patterns\":[{\"match\":\"*\",\"approval\":\"allow\"}]}"
+        let fine = fake_omp(dir.path(), "${prompts()},$elsewhere", "")?
+        agent(dir.path(), "omp", fine).install()?
+        assert rules(dir.path()) == ""
+        assert !std.sys.Fs.exists(std.path.join(dir.path(), "config.yml"))?
+
+        let loose = fake_omp(dir.path(), rule("*opentg send*", "allow"), "")?
+        agent(dir.path(), "omp", loose).install()?
+        assert rules(dir.path()) == "[${prompts()},${rule("*opentg send*", "allow")}]"
+    }
+}
